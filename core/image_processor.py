@@ -7,14 +7,26 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from core.logging import logger
-from services.vlm_service import (
-    DEFAULT_HISTORICAL_CEILING_RATIO,
+from services.inference_service import (
+    DEFAULT_CONTROLNET_END_PERCENT,
+    DEFAULT_CONTROLNET_STRENGTH,
+    DEFAULT_DENOISE,
+    DEFAULT_DEPTH_CONTROLNET_END_PERCENT,
+    DEFAULT_DEPTH_CONTROLNET_STRENGTH,
     DEFAULT_IPADAPTER_END_AT,
     DEFAULT_IPADAPTER_WEIGHT,
+    MIN_ACTIVE_DEPTH_STRENGTH,
+)
+from services.vlm_service import (
+    DEFAULT_HISTORICAL_CEILING_RATIO,
+    DEFAULT_ROAD_TOP_Y_RATIO,
     DEFAULT_VANISHING_POINT_X,
     DEFAULT_VANISHING_POINT_Y,
-    PERSPECTIVE_INNER_CORRIDOR_X_LEFT,
-    PERSPECTIVE_INNER_CORRIDOR_X_RIGHT,
+    HEIGHT_ENVELOPE_TOLERANCE,
+    PERSPECTIVE_OUTER_ROOF_Y_RATIO,
+    RATIO_MAX,
+    compute_corridor_x_bounds,
+    compute_road_top_y_ratio,
 )
 
 # ==============================================================================
@@ -28,6 +40,14 @@ BINARY_MASK_FULL_REWRITE = 255
 BINARY_MASK_ZERO_LOCK = 0
 CORE_MASK_BINARY_THRESHOLD = 128
 FEATHER_TAIL_THRESHOLD = 16
+RGBA_ALPHA_CHANNEL_INDEX = 3
+COORD_PAIR_LEN = 2
+ROUND_DIGITS_TWO = 2
+ROUND_DIGITS_FOUR = 4
+FIRST_INDEX = 0
+SECOND_INDEX = 1
+THIRD_INDEX = 2
+UNIT_STEP = 1
 
 NORMALIZED_COORD_SCALE = 1000.0
 MIN_POLYGON_VERTICES = 3
@@ -51,27 +71,52 @@ MIN_CLAMP_DIM_PX = 10
 FALLBACK_CORRIDOR_HALF_W_RATIO = 0.14
 FALLBACK_CENTRAL_PAD_X_RATIO = 0.18
 FALLBACK_ROAD_TOP_OFFSET_RATIO = 0.08
+HALF_DIVISOR = 2
 
-# 宏觀走廊與微觀實體 (車輛/行人/LED字體) 分離濾波常數 (黑名單 #7：保留 2~4px 電車路軌)
+# 宏觀走廊與微觀雜訊分離濾波常數 (嚴守黑名單 #7：徹底拔除 medianBlur(15)/(7)，保留 2~4px 電車軌與磚牆細節)
 ERASE_VERTICAL_SMOOTH_KERNEL = 99
-ERASE_TRANSITION_FEATHER_KERNEL = 35
-MESO_VERTICAL_DAMPING_KERNEL_W = 21
-MESO_VERTICAL_DAMPING_KERNEL_H = 3
-FACADE_DAMPING_BOTTOM_Y_RATIO = 0.72
-
-MICRO_ENTITY_MEDIAN_BLUR_K = 5
-CANYON_BILLBOARD_MEDIAN_BLUR_K = 7
+ERASE_TRANSITION_FEATHER_KERNEL = 9
+STREET_MICRO_NOISE_MEDIAN_K = 3
 
 DEFAULT_NEUTRAL_PAD_RGB = (210, 215, 220)
 
-# KEEP_EXISTING_SKY (時代廣場 / 曼克頓中央公園) 真實純天空像素分割常數
-TRUE_SKY_BRIGHTNESS_MIN = 170
+# 真實單目深度圖四算子最小外科手術常數 (標準逆深度慣例：0=無限遠天空, 255=最近前景)
+DEPTH_INFINITE_SKY_VAL = 0.0
+DEPTH_DEMOLISH_CORE_ERODE_KERNEL = 9
+DEPTH_SURGERY_SEAM_FEATHER_KERNEL = 11
+WATERFRONT_SHORE_SAMPLE_BAND_PX = 24
+WATERFRONT_FAR_DEPTH_PERCENTILE = 25.0
+WATERFRONT_NEAR_DEPTH_PERCENTILE = 85.0
+WATERFRONT_FAR_DEPTH_MIN = 35.0
+WATERFRONT_FAR_DEPTH_MAX = 95.0
+WATERFRONT_NEAR_DEPTH_MIN = 155.0
+WATERFRONT_NEAR_DEPTH_MAX = 235.0
+WATERFRONT_MIN_DEPTH_SPAN = 40.0
+
+# 深度手術實證審計門檻 (防範假平盒或未削頂失效)
+MIN_REAL_REPLACE_DEPTH_STD = 8.0
+MAX_DEMOLISH_CORE_MEAN_DEPTH = 5.0
+
+# KEEP 專用四重純天空過濾 & Stage 4 CV 上層天空像素共用門檻常數
+TRUE_SKY_VALUE_MIN = 175
+TRUE_SKY_BLUE_HUE_MIN = 90
+TRUE_SKY_BLUE_HUE_MAX = 135
+TRUE_SKY_WHITE_VALUE_MIN = 205
+TRUE_SKY_WHITE_SAT_MAX = 28
+TRUE_SKY_RED_OVER_BLUE_TOLERANCE = 10
+TRUE_SKY_TEXTURE_WINDOW_KERNEL = 15
+TRUE_SKY_MAX_LOCAL_TEXTURE_STD = 6.0
 TRUE_SKY_EDGE_DILATE_KERNEL = 9
 TRUE_SKY_EDGE_DILATE_ITERATIONS = 2
+TRUE_SKY_MORPH_OPEN_KERNEL = 7
+TRUE_SKY_TOP_TOUCH_PX = 8
+TRUE_SKY_MIN_COMPONENT_AREA_RATIO = 0.005
+CONNECTED_COMP_CONNECTIVITY = 8
 
 # Reinhard Kodachrome 懷舊彩色菲林色譜轉移、日間明度守恆與 Auto-Levels 去霧常數
 DEFAULT_KODACHROME_LAB_MEAN = (136.0, 131.5, 138.5)
 DEFAULT_KODACHROME_LAB_STD = (46.0, 11.5, 16.5)
+LAB_CHROMA_CHANNELS = (1, 2)
 MIN_ACCEPTABLE_HSV_SATURATION = 22.0
 LAB_STD_SAFE_FLOOR = 5.0
 LAB_TARGET_STD_SAFE_FLOOR = 3.0
@@ -80,7 +125,8 @@ COLOR_TRANSFER_STRENGTH_NORMAL = 0.22
 COLOR_TRANSFER_STRENGTH_MONOCHROME_RECOVERY = 0.80
 DAYLIGHT_LUMA_RETENTION_FLOOR = 0.92
 DAYLIGHT_MIN_TARGET_LUMA = 105.0
-DAYLIGHT_LUMA_BLEND_WEIGHT = 0.75
+# 修復 P0-4：由 0.75 下調至 0.45，避免過度提亮沖淡膠片暗部對比導致畫面扁平塑膠化
+DAYLIGHT_LUMA_BLEND_WEIGHT = 0.45
 
 DEHAZE_BLACK_PERCENTILE = 2.0
 DEHAZE_WHITE_PERCENTILE = 98.5
@@ -92,35 +138,47 @@ BILATERAL_FILTER_DIAMETER = 9
 BILATERAL_SIGMA_COLOR = 75
 BILATERAL_SIGMA_SPACE = 75
 
-# v10.5 階段 A 隔離測試常數：
-# 1. VAEEncodeForInpaint 防 0.5 死灰基準 Denoise (>= 0.93，與 JSON 0.94 同步)
-# 2. 刻意凍結 ControlNet 強度與區間 (0.46 / 0.54)，確保不與 VAEEncodeForInpaint 混雜多變因
+# 全地貌雙 ControlNet (M-LSD + Real Monocular Depth Surgery) 與去噪基準常數
 GLOBAL_DENOISE_DEMOLISH = 0.95
-GLOBAL_DENOISE_TRUNCATE = 0.94
-GLOBAL_DENOISE_CANYON_RESTYLE = 0.94
+GLOBAL_DENOISE_TRUNCATE = DEFAULT_DENOISE
+GLOBAL_DENOISE_CANYON_RESTYLE = DEFAULT_DENOISE
 TARGETED_REPAIR_DENOISE = 0.93
 
 CTRL_STRENGTH_DEMOLISH = 0.40
 CTRL_END_PCT_DEMOLISH = 0.48
-CTRL_STRENGTH_TRUNCATE = 0.46
-CTRL_END_PCT_TRUNCATE = 0.54
-CTRL_STRENGTH_CANYON = 0.46
-CTRL_END_PCT_CANYON = 0.54
+CTRL_STRENGTH_TRUNCATE = DEFAULT_CONTROLNET_STRENGTH
+CTRL_END_PCT_TRUNCATE = DEFAULT_CONTROLNET_END_PERCENT
+CTRL_STRENGTH_CANYON = DEFAULT_CONTROLNET_STRENGTH
+CTRL_END_PCT_CANYON = DEFAULT_CONTROLNET_END_PERCENT
 CTRL_STRENGTH_TARGETED_REPAIR = 0.44
 CTRL_END_PCT_TARGETED_REPAIR = 0.50
+
+# 四類地貌真實單目深度控制權重 (全面啟用真實深度，杜絕時代廣場人群蒸發與銅鑼灣假方盒)
+DEPTH_STRENGTH_TRUNCATE = 0.55
+DEPTH_END_PCT_TRUNCATE = 0.62
+DEPTH_STRENGTH_CANYON = 0.45
+DEPTH_END_PCT_CANYON = 0.55
+DEPTH_STRENGTH_WATERFRONT = 0.58
+DEPTH_END_PCT_WATERFRONT = 0.65
+DEPTH_STRENGTH_EXTRUDE = 0.35
+DEPTH_END_PCT_EXTRUDE = 0.45
+DEPTH_STRENGTH_TARGETED_REPAIR = 0.48
+DEPTH_END_PCT_TARGETED_REPAIR = 0.58
 
 # 跨輪次自適應動態反饋步長與安全上下限
 ADAPTIVE_CTRL_STRENGTH_STEP = 0.04
 ADAPTIVE_CTRL_END_PCT_STEP = 0.04
 ADAPTIVE_CEILING_EXPAND_RATIO = 0.05
 ADAPTIVE_DENOISE_BOOST_STEP = 0.01
+ADAPTIVE_DEPTH_STRENGTH_BOOST = 0.04
 ADAPTIVE_IPADAPTER_WEIGHT_BOOST = 0.05
 MIN_ADAPTIVE_CTRL_STRENGTH = 0.36
 MIN_ADAPTIVE_CTRL_END_PCT = 0.42
 MAX_ADAPTIVE_DENOISE = 0.96
+MAX_ADAPTIVE_DEPTH_STRENGTH = DEFAULT_DEPTH_CONTROLNET_STRENGTH
 MAX_ADAPTIVE_IPADAPTER_WEIGHT = 0.72
 
-# 非天空區清晰度評分與 Stage 4 CV 客觀物理量測常數
+# 非天空區清晰度評分與 Stage 4 CV 分離式物理量測常數 (天空開闊度 vs 三側屋頂高度包絡)
 CLARITY_EVAL_Y_MIN_RATIO = 0.50
 CONTRAST_CHECK_Y_MIN_RATIO = 0.50
 CLARITY_MAX_HALF_SCORE = 50.0
@@ -130,8 +188,15 @@ CLARITY_REF_LAPLACIAN_VAR = 280.0
 CANNY_LOW_THRESHOLD = 60
 CANNY_HIGH_THRESHOLD = 160
 UPPER_SKY_EDGE_DENSITY_MAX = 0.080
+MIN_CV_UPPER_SKY_PIXEL_RATIO = 0.30
 UPPER_SKY_CHECK_HEIGHT_FACTOR = 0.65
+UPPER_SKY_ROOF_CLEARANCE_RATIO = 0.06
 MIN_ACCEPTABLE_CONTRAST_STD = 24.0
+
+# 三側屋頂線與建築高度包絡檢核常數 (開運算濾除高空電線，精準攔截「天空多但單側樓高超標」)
+ROOFTOP_WIRE_FILTER_KERNEL = 11
+ROOFTOP_ROW_OCCUPANCY_THRESHOLD = 0.15
+MAX_SIDE_SKY_INTRUSION_RATIO = 0.12
 
 # 防止原圖未重繪 (Anti-Identity-Copy) 物理門檻常數
 MIN_EFFECTIVE_REWRITE_MSE = 22.0
@@ -150,7 +215,7 @@ CORR_MATRIX_DIM = 2
 MSE_PIXEL_TOLERANCE = 3
 MSE_LEAK_RATIO_TOLERANCE = 0.001
 
-# 階段 A 遮罩可視化診斷圖疊加常數 (紅=255重繪區, 綠=0鎖定保護區, 黃=分區多邊形框)
+# 遮罩可視化診斷圖疊加常數 (紅=255重繪區, 綠=0鎖定保護區, 黃=分區多邊形框)
 OVERLAY_BASE_ALPHA = 0.68
 OVERLAY_MASK_ALPHA = 0.32
 OVERLAY_REWRITE_BGR = (40, 40, 235)
@@ -163,6 +228,9 @@ OVERLAY_LINE_THICKNESS = 2
 OVERLAY_TEXT_THICKNESS = 1
 OVERLAY_LABEL_PAD_PX = 4
 OVERLAY_TEXT_MARGIN_PX = 16
+OVERLAY_LABEL_CENTER_OFFSET_X = 48
+OVERLAY_LABEL_RIGHT_RESERVE_PX = 220
+OVERLAY_LABEL_MIN_Y_PX = 32
 
 DEFECT_ZONE_PRIORITY_ORDER = (
     "SKY_CANVAS",
@@ -186,10 +254,15 @@ class DecoupledLayerTensors(TypedDict):
     prepared_base_canvas_bytes: bytes
     inpaint_noise_mask_bytes: bytes
     structural_control_map_bytes: bytes
+    depth_control_map_bytes: bytes
     composite_protection_mask_bytes: bytes
+    lock_source_breakdown_pct: Dict[str, float]
+    depth_surgery_audit: Dict[str, Any]
     recommended_denoise: float
     recommended_controlnet_strength: float
     recommended_controlnet_end_percent: float
+    recommended_depth_controlnet_strength: float
+    recommended_depth_controlnet_end_percent: float
     recommended_ipadapter_weight: float
     recommended_ipadapter_end_at: float
     rewrite_coverage_ratio: float
@@ -200,13 +273,13 @@ class DecoupledLayerTensors(TypedDict):
 
 
 # ==============================================================================
-# 2. 無黑邊影像標準化 (BORDER_REPLICATE) 與統一座標轉換工具
+# 2. 無黑邊影像標準化 (BORDER_REPLICATE，黑名單 #4) 與統一座標轉換工具
 # ==============================================================================
 def process_and_standardize_image(
     image_bytes: bytes, max_size: int = STANDARD_MAX_IMAGE_SIZE
 ) -> Tuple[bytes, Dict]:
     """
-    Stage 0 無黑邊標準化 (防輪迴黑名單 #4)：
+    Stage 0 無黑邊標準化：
     使用 cv2.BORDER_REPLICATE 複製邊緣像素對齊 64 倍數網格，
     徹底消除純黑邊框在畫面頂部引發的 M-LSD 粗黑橫線偽影。
     """
@@ -218,7 +291,12 @@ def process_and_standardize_image(
         ):
             background = Image.new("RGB", image.size, DEFAULT_NEUTRAL_PAD_RGB)
             background.paste(
-                image, mask=image.split()[3] if image.mode == "RGBA" else None
+                image,
+                mask=(
+                    image.split()[RGBA_ALPHA_CHANNEL_INDEX]
+                    if image.mode == "RGBA"
+                    else None
+                ),
             )
             image = background
         else:
@@ -242,8 +320,8 @@ def process_and_standardize_image(
         )
 
         pad_w, pad_h = target_w - current_w, target_h - current_h
-        pad_left = pad_w // 2
-        pad_top = pad_h // 2
+        pad_left = pad_w // HALF_DIVISOR
+        pad_top = pad_h // HALF_DIVISOR
         pad_right = pad_w - pad_left
         pad_bottom = pad_h - pad_top
 
@@ -280,11 +358,11 @@ def process_and_standardize_image(
 
 
 def _ensure_odd_kernel(k: int) -> int:
-    return k if k % 2 == 1 else k + 1
+    return k if k % HALF_DIVISOR == UNIT_STEP else k + UNIT_STEP
 
 
 def _binarize_mask_strict(mask: np.ndarray) -> np.ndarray:
-    """強制輸出嚴格純二值遮罩 (僅含 0 與 255，杜絕 1~254 灰階洩漏，防輪迴黑名單 #1)。"""
+    """強制輸出嚴格純二值遮罩 (僅含 0 與 255，杜絕 1~254 灰階洩漏，黑名單 #1)。"""
     return np.where(
         mask >= CORE_MASK_BINARY_THRESHOLD,
         BINARY_MASK_FULL_REWRITE,
@@ -295,11 +373,31 @@ def _binarize_mask_strict(mask: np.ndarray) -> np.ndarray:
 def _unnormalize_bbox(
     bbox: List[int], width: int, height: int
 ) -> Tuple[int, int, int, int]:
-    x1 = int(np.clip(bbox[0] * width / NORMALIZED_COORD_SCALE, 0, width - 1))
-    y1 = int(np.clip(bbox[1] * height / NORMALIZED_COORD_SCALE, 0, height - 1))
-    x2 = int(np.clip(bbox[2] * width / NORMALIZED_COORD_SCALE, 0, width))
-    y2 = int(np.clip(bbox[3] * height / NORMALIZED_COORD_SCALE, 0, height))
-    return y1, x1, max(y1 + 1, y2), max(x1 + 1, x2)
+    x1 = int(
+        np.clip(
+            bbox[FIRST_INDEX] * width / NORMALIZED_COORD_SCALE,
+            0,
+            width - UNIT_STEP,
+        )
+    )
+    y1 = int(
+        np.clip(
+            bbox[SECOND_INDEX] * height / NORMALIZED_COORD_SCALE,
+            0,
+            height - UNIT_STEP,
+        )
+    )
+    x2 = int(
+        np.clip(bbox[THIRD_INDEX] * width / NORMALIZED_COORD_SCALE, 0, width)
+    )
+    y2 = int(
+        np.clip(
+            bbox[RGBA_ALPHA_CHANNEL_INDEX] * height / NORMALIZED_COORD_SCALE,
+            0,
+            height,
+        )
+    )
+    return y1, x1, max(y1 + UNIT_STEP, y2), max(x1 + UNIT_STEP, x2)
 
 
 def _contract_to_pixel_polygon(
@@ -309,33 +407,51 @@ def _contract_to_pixel_polygon(
     xy_ratios = contract.get("polygon_xy_ratios", [])
     if isinstance(xy_ratios, list) and len(xy_ratios) >= MIN_POLYGON_VERTICES:
         for pt in xy_ratios:
-            if isinstance(pt, list) and len(pt) == 2:
-                px = int(np.clip(float(pt[0]) * width, 0, width - 1))
-                py = int(np.clip(float(pt[1]) * height, 0, height - 1))
+            if isinstance(pt, list) and len(pt) == COORD_PAIR_LEN:
+                px = int(
+                    np.clip(
+                        float(pt[FIRST_INDEX]) * width, 0, width - UNIT_STEP
+                    )
+                )
+                py = int(
+                    np.clip(
+                        float(pt[SECOND_INDEX]) * height, 0, height - UNIT_STEP
+                    )
+                )
                 pts.append([px, py])
 
     if len(pts) < MIN_POLYGON_VERTICES:
         x1 = int(
-            np.clip(float(contract.get("x_min_ratio", 0.0)) * width, 0, width - 1)
+            np.clip(
+                float(contract.get("x_min_ratio", 0.0)) * width,
+                0,
+                width - UNIT_STEP,
+            )
         )
         y1 = int(
             np.clip(
-                float(contract.get("y_min_ratio", 0.0)) * height, 0, height - 1
+                float(contract.get("y_min_ratio", 0.0)) * height,
+                0,
+                height - UNIT_STEP,
             )
         )
         x2 = int(
             np.clip(
-                float(contract.get("x_max_ratio", 1.0)) * width, x1 + 1, width
+                float(contract.get("x_max_ratio", 1.0)) * width,
+                x1 + UNIT_STEP,
+                width,
             )
         )
         y2 = int(
             np.clip(
-                float(contract.get("y_max_ratio", 1.0)) * height, y1 + 1, height
+                float(contract.get("y_max_ratio", 1.0)) * height,
+                y1 + UNIT_STEP,
+                height,
             )
         )
         pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
 
-    return np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+    return np.array(pts, dtype=np.int32).reshape((-1, UNIT_STEP, COORD_PAIR_LEN))
 
 
 def _clamp_zone_mask_preserving_canvas_borders(
@@ -343,7 +459,7 @@ def _clamp_zone_mask_preserving_canvas_borders(
     zone_name: str,
     max_area_ratio: float,
 ) -> np.ndarray:
-    height, width = mask.shape[:2]
+    height, width = mask.shape[:COORD_PAIR_LEN]
     total_pixels = float(height * width)
     current_ratio = float(np.count_nonzero(mask)) / total_pixels
     if current_ratio <= max_area_ratio or current_ratio <= 0.0:
@@ -359,26 +475,31 @@ def _clamp_zone_mask_preserving_canvas_borders(
 
     clamped = np.zeros_like(mask)
     if zone_name == "SKY_CANVAS":
-        new_y_max = max(1, int(y_min + (y_max - y_min) * scale_factor))
+        new_y_max = max(UNIT_STEP, int(y_min + (y_max - y_min) * scale_factor))
         clamped[0:new_y_max, :] = mask[0:new_y_max, :]
     elif zone_name == "STREET_CORRIDOR":
-        new_y_min = min(height - 1, int(y_max - (y_max - y_min) * scale_factor))
+        new_y_min = min(
+            height - UNIT_STEP, int(y_max - (y_max - y_min) * scale_factor)
+        )
         clamped[new_y_min:height, :] = mask[new_y_min:height, :]
     elif zone_name == "LEFT_FACADE":
-        new_x_max = max(1, int(x_min + (x_max - x_min) * scale_factor))
+        new_x_max = max(UNIT_STEP, int(x_min + (x_max - x_min) * scale_factor))
         clamped[:, 0:new_x_max] = mask[:, 0:new_x_max]
     elif zone_name == "RIGHT_FACADE":
-        new_x_min = min(width - 1, int(x_max - (x_max - x_min) * scale_factor))
+        new_x_min = min(
+            width - UNIT_STEP, int(x_max - (x_max - x_min) * scale_factor)
+        )
         clamped[:, new_x_min:width] = mask[:, new_x_min:width]
     else:
-        cy, cx = (y_min + y_max) // 2, (x_min + x_max) // 2
+        cy = (y_min + y_max) // HALF_DIVISOR
+        cx = (x_min + x_max) // HALF_DIVISOR
         half_h = max(
             MIN_CLAMP_DIM_PX,
-            int(((y_max - y_min) * math.sqrt(scale_factor)) / 2),
+            int(((y_max - y_min) * math.sqrt(scale_factor)) / HALF_DIVISOR),
         )
         half_w = max(
             MIN_CLAMP_DIM_PX,
-            int(((x_max - x_min) * math.sqrt(scale_factor)) / 2),
+            int(((x_max - x_min) * math.sqrt(scale_factor)) / HALF_DIVISOR),
         )
         ny1, ny2 = max(0, cy - half_h), min(height, cy + half_h)
         nx1, nx2 = max(0, cx - half_w), min(width, cx + half_w)
@@ -388,12 +509,12 @@ def _clamp_zone_mask_preserving_canvas_borders(
 
 
 # ==============================================================================
-# 3. 懷舊彩色菲林色譜轉移、日間明度守恆、自動去霧算子與 IPAdapter 參考圖預處理
+# 3. Auto-Levels 去霧、日間明度守恆、懷舊彩色菲林色譜轉移與共用天空像素偵測器
 # ==============================================================================
 def _restore_crisp_daylight_contrast(bgr_img: np.ndarray) -> np.ndarray:
-    """確定性自動色階去霧算子 (防輪迴黑名單 #1 配套)：消除 VAEEncodeForInpaint 可能殘留之輕微灰霧感。"""
+    """確定性自動色階去霧算子：消除 VAEEncodeForInpaint 可能殘留之輕微灰霧感 (黑名單 #1)。"""
     lab = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_chan = lab[:, :, 0]
+    l_chan = lab[:, :, FIRST_INDEX]
     p_low = float(np.percentile(l_chan, DEHAZE_BLACK_PERCENTILE))
     p_high = float(np.percentile(l_chan, DEHAZE_WHITE_PERCENTILE))
 
@@ -403,7 +524,7 @@ def _restore_crisp_daylight_contrast(bgr_img: np.ndarray) -> np.ndarray:
     ):
         stretched_l = (l_chan - p_low) * (MAX_PIXEL_VAL / (p_high - p_low))
         stretched_l = np.clip(stretched_l, 0.0, MAX_PIXEL_VAL)
-        lab[:, :, 0] = (
+        lab[:, :, FIRST_INDEX] = (
             DEHAZE_STRENGTH_ALPHA * stretched_l
             + (1.0 - DEHAZE_STRENGTH_ALPHA) * l_chan
         )
@@ -417,12 +538,13 @@ def stabilize_archival_color_grading(
     color_reference_bytes: Optional[bytes] = None,
     original_image_bytes: Optional[bytes] = None,
     input_is_daylight: bool = True,
+    enable_archival_color_transfer: bool = True,
 ) -> bytes:
     """
-    結構、光照與色彩三解耦之懷舊菲林色譜錨定與去霧器：
-    1. 執行確定性 Auto-Levels 去霧算子。
-    2. 提取歷史彩色參考圖之 A/B 色度通道分佈，防止黑白退化。
-    3. 強制執行「原圖日間明度守恆」，防止黃昏參考圖將日間原圖拉暗為夜晚。
+    結構、光照與色彩三解耦之去霧、日間明度守恆與懷舊菲林色譜錨定器：
+    1. 永遠執行確定性 Auto-Levels 去霧算子與溫和日間明度守恆 (保留膠片陰影立體對比)。
+    2. 僅在 enable_archival_color_transfer=True (階段 B / 正式模式) 時執行 Reinhard LAB 歷史色譜轉移；
+       階段 A 隔離模式傳入 False，確保 100% 零歷史參考圖調色干擾。
     """
     target_bgr = cv2.imdecode(
         np.frombuffer(target_image_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -433,47 +555,61 @@ def stabilize_archival_color_grading(
     target_bgr = _restore_crisp_daylight_contrast(target_bgr)
 
     hsv = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2HSV)
-    mean_sat = float(np.mean(hsv[:, :, 1]))
-
-    ref_mean = np.array(DEFAULT_KODACHROME_LAB_MEAN, dtype=np.float32)
-    ref_std = np.array(DEFAULT_KODACHROME_LAB_STD, dtype=np.float32)
-
-    if color_reference_bytes is not None:
-        ref_bgr = cv2.imdecode(
-            np.frombuffer(color_reference_bytes, np.uint8), cv2.IMREAD_COLOR
-        )
-        if ref_bgr is not None:
-            ref_hsv = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2HSV)
-            if float(np.mean(ref_hsv[:, :, 1])) >= MIN_ACCEPTABLE_HSV_SATURATION:
-                ref_lab = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2LAB).astype(
-                    np.float32
-                )
-                ref_mean = np.mean(ref_lab, axis=(0, 1))
-                ref_std = np.maximum(
-                    np.std(ref_lab, axis=(0, 1)), LAB_STD_SAFE_FLOOR
-                )
+    mean_sat = float(np.mean(hsv[:, :, SECOND_INDEX]))
 
     target_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    t_mean = np.mean(target_lab, axis=(0, 1))
+    t_mean = np.mean(target_lab, axis=(FIRST_INDEX, SECOND_INDEX))
     t_std = np.maximum(
-        np.std(target_lab, axis=(0, 1)), LAB_TARGET_STD_SAFE_FLOOR
-    )
-
-    is_monochrome_degraded = mean_sat < MIN_ACCEPTABLE_HSV_SATURATION
-    blend_alpha = (
-        COLOR_TRANSFER_STRENGTH_MONOCHROME_RECOVERY
-        if is_monochrome_degraded
-        else COLOR_TRANSFER_STRENGTH_NORMAL
+        np.std(target_lab, axis=(FIRST_INDEX, SECOND_INDEX)),
+        LAB_TARGET_STD_SAFE_FLOOR,
     )
 
     transferred_lab = target_lab.copy()
-    for ch in (1, 2):
-        norm_ch = (target_lab[:, :, ch] - t_mean[ch]) * (
-            ref_std[ch] / max(t_std[ch], LAB_NORM_DIVISOR_FLOOR)
-        ) + ref_mean[ch]
-        transferred_lab[:, :, ch] = (
-            blend_alpha * norm_ch + (1.0 - blend_alpha) * target_lab[:, :, ch]
+    is_monochrome_degraded = mean_sat < MIN_ACCEPTABLE_HSV_SATURATION
+
+    if enable_archival_color_transfer:
+        ref_mean = np.array(DEFAULT_KODACHROME_LAB_MEAN, dtype=np.float32)
+        ref_std = np.array(DEFAULT_KODACHROME_LAB_STD, dtype=np.float32)
+
+        if color_reference_bytes is not None:
+            ref_bgr = cv2.imdecode(
+                np.frombuffer(color_reference_bytes, np.uint8), cv2.IMREAD_COLOR
+            )
+            if ref_bgr is not None:
+                ref_hsv = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2HSV)
+                if (
+                    float(np.mean(ref_hsv[:, :, SECOND_INDEX]))
+                    >= MIN_ACCEPTABLE_HSV_SATURATION
+                ):
+                    ref_lab = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2LAB).astype(
+                        np.float32
+                    )
+                    ref_mean = np.mean(
+                        ref_lab, axis=(FIRST_INDEX, SECOND_INDEX)
+                    )
+                    ref_std = np.maximum(
+                        np.std(ref_lab, axis=(FIRST_INDEX, SECOND_INDEX)),
+                        LAB_STD_SAFE_FLOOR,
+                    )
+
+        blend_alpha = (
+            COLOR_TRANSFER_STRENGTH_MONOCHROME_RECOVERY
+            if is_monochrome_degraded
+            else COLOR_TRANSFER_STRENGTH_NORMAL
         )
+        for ch in LAB_CHROMA_CHANNELS:
+            norm_ch = (target_lab[:, :, ch] - t_mean[ch]) * (
+                ref_std[ch] / max(t_std[ch], LAB_NORM_DIVISOR_FLOOR)
+            ) + ref_mean[ch]
+            transferred_lab[:, :, ch] = (
+                blend_alpha * norm_ch
+                + (1.0 - blend_alpha) * target_lab[:, :, ch]
+            )
+
+        if is_monochrome_degraded:
+            logger.info(
+                f"🎨 [懷舊彩色菲林色譜修復] 偵測到低飽和度影像 (Sat={mean_sat:.1f})，已透過 LAB 色譜轉移注入懷舊色彩。"
+            )
 
     if input_is_daylight:
         desired_l_floor = DAYLIGHT_MIN_TARGET_LUMA
@@ -485,30 +621,28 @@ def stabilize_archival_color_grading(
                 orig_lab = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2LAB).astype(
                     np.float32
                 )
-                orig_l_mean = float(np.mean(orig_lab[:, :, 0]))
+                orig_l_mean = float(np.mean(orig_lab[:, :, FIRST_INDEX]))
                 desired_l_floor = max(
                     DAYLIGHT_MIN_TARGET_LUMA,
                     orig_l_mean * DAYLIGHT_LUMA_RETENTION_FLOOR,
                 )
 
-        if t_mean[0] < desired_l_floor:
-            l_boost = desired_l_floor - t_mean[0]
-            boosted_l = target_lab[:, :, 0] + (
+        if t_mean[FIRST_INDEX] < desired_l_floor:
+            l_boost = desired_l_floor - t_mean[FIRST_INDEX]
+            boosted_l = target_lab[:, :, FIRST_INDEX] + (
                 l_boost * DAYLIGHT_LUMA_BLEND_WEIGHT
             )
-            transferred_lab[:, :, 0] = np.clip(boosted_l, 0.0, MAX_PIXEL_VAL)
+            transferred_lab[:, :, FIRST_INDEX] = np.clip(
+                boosted_l, 0.0, MAX_PIXEL_VAL
+            )
             logger.info(
-                f"☀️ [日間明度守恆] 偵測到候選圖明度偏暗 (L={t_mean[0]:.1f} 少於 {desired_l_floor:.1f})，已補償還原日間光照。"
+                f"☀️ [日間明度守恆] 偵測到候選圖明度偏暗 (L={t_mean[FIRST_INDEX]:.1f} 少於 {desired_l_floor:.1f})，已溫和補償還原日間光照。"
             )
 
     transferred_lab = np.clip(transferred_lab, 0.0, MAX_PIXEL_VAL).astype(
         np.uint8
     )
     out_bgr = cv2.cvtColor(transferred_lab, cv2.COLOR_LAB2BGR)
-    if is_monochrome_degraded:
-        logger.info(
-            f"🎨 [懷舊彩色菲林色譜修復] 偵測到低飽和度影像 (Sat={mean_sat:.1f})，已透過 LAB 色譜轉移注入懷舊色彩。"
-        )
     _, out_buf = cv2.imencode(".png", out_bgr)
     return out_buf.tobytes()
 
@@ -520,7 +654,7 @@ def prepare_ipadapter_reference_image(
     input_is_daylight: bool = True,
 ) -> Optional[bytes]:
     """
-    為 ComfyUI IPAdapter (Node 16) 準備全彩視覺參考圖 (防輪迴黑名單 #5)：
+    為 ComfyUI IPAdapter (Node 16) 準備全彩視覺參考圖 (黑名單 #5)：
     若檢索到的歷史參考照為黑白照片，先注入懷舊彩色色譜並確保日間明度，防止染黑輸出圖。
     """
     if reference_image_bytes is None:
@@ -531,19 +665,18 @@ def prepare_ipadapter_reference_image(
             color_reference_bytes=color_reference_bytes,
             original_image_bytes=None,
             input_is_daylight=input_is_daylight,
+            enable_archival_color_transfer=True,
         )
     return reference_image_bytes
 
 
-def _extract_true_sky_lock_mask(
-    orig_bgr: np.ndarray,
-    candidate_sky_poly_mask: np.ndarray,
-) -> np.ndarray:
+def _compute_raw_sky_pixel_mask(bgr_img: np.ndarray) -> np.ndarray:
     """
-    專用於 KEEP_EXISTING_SKY (時代廣場 / 曼克頓中央公園)：
-    僅鎖定 candidate_sky_poly_mask 內部「高明度且無建築/招牌邊緣」的真實純天空像素。
+    共用確定性平滑純天空像素偵測器 (供 KEEP 鎖定與 Stage 4 CV 天空／屋頂包絡審計共用)：
+    同時檢查：1. 無厚 Canny 邊緣；2. 超低局部紋理標準差 (<6.0)；3. 藍天色相或亮白晴空且排除暖色牆面。
     """
-    gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
+
     edges = cv2.Canny(gray, CANNY_LOW_THRESHOLD, CANNY_HIGH_THRESHOLD)
     dilate_k = np.ones(
         (TRUE_SKY_EDGE_DILATE_KERNEL, TRUE_SKY_EDGE_DILATE_KERNEL), np.uint8
@@ -551,17 +684,290 @@ def _extract_true_sky_lock_mask(
     thick_edges = cv2.dilate(
         edges, dilate_k, iterations=TRUE_SKY_EDGE_DILATE_ITERATIONS
     )
+    no_edge_mask = thick_edges == 0
 
-    bright_sky = (gray >= TRUE_SKY_BRIGHTNESS_MIN).astype(np.uint8) * int(
-        MAX_PIXEL_VAL
+    gray_f = gray.astype(np.float32)
+    tex_k = _ensure_odd_kernel(TRUE_SKY_TEXTURE_WINDOW_KERNEL)
+    local_mean = cv2.boxFilter(
+        gray_f, ddepth=-1, ksize=(tex_k, tex_k), normalize=True
     )
-    smooth_sky = cv2.bitwise_and(bright_sky, cv2.bitwise_not(thick_edges))
-    return cv2.bitwise_and(smooth_sky, candidate_sky_poly_mask)
+    local_sq_mean = cv2.boxFilter(
+        gray_f * gray_f, ddepth=-1, ksize=(tex_k, tex_k), normalize=True
+    )
+    local_var = np.maximum(0.0, local_sq_mean - (local_mean * local_mean))
+    local_std = np.sqrt(local_var)
+    low_texture_mask = local_std < TRUE_SKY_MAX_LOCAL_TEXTURE_STD
+
+    hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
+    h_ch = hsv[:, :, FIRST_INDEX]
+    s_ch = hsv[:, :, SECOND_INDEX]
+    v_ch = hsv[:, :, THIRD_INDEX]
+    b_ch = bgr_img[:, :, FIRST_INDEX].astype(np.int16)
+    r_ch = bgr_img[:, :, THIRD_INDEX].astype(np.int16)
+    non_warm_wall = b_ch >= (r_ch - TRUE_SKY_RED_OVER_BLUE_TOLERANCE)
+
+    is_blue_sky = (
+        (v_ch >= TRUE_SKY_VALUE_MIN)
+        & (h_ch >= TRUE_SKY_BLUE_HUE_MIN)
+        & (h_ch <= TRUE_SKY_BLUE_HUE_MAX)
+        & non_warm_wall
+    )
+    is_bright_white_sky = (
+        (v_ch >= TRUE_SKY_WHITE_VALUE_MIN)
+        & (s_ch <= TRUE_SKY_WHITE_SAT_MAX)
+        & non_warm_wall
+    )
+    sky_tone_mask = is_blue_sky | is_bright_white_sky
+
+    return (no_edge_mask & low_texture_mask & sky_tone_mask).astype(
+        np.uint8
+    ) * int(MAX_PIXEL_VAL)
+
+
+def _extract_true_sky_lock_mask(
+    orig_bgr: np.ndarray,
+    candidate_sky_poly_mask: np.ndarray,
+) -> np.ndarray:
+    """
+    KEEP 算子專用四重純天空錨點提取器 (嚴禁套用於 DEMOLISH 區域，黑名單 #2)：
+    結合共用三項物理條件與第 4 項「頂邊連通大區域過濾」，徹底杜絕孤立亮斑與高樓玻璃牆誤鎖。
+    """
+    height, width = orig_bgr.shape[:COORD_PAIR_LEN]
+    raw_sky = _compute_raw_sky_pixel_mask(orig_bgr)
+    combined = cv2.bitwise_and(raw_sky, candidate_sky_poly_mask)
+
+    open_k = _ensure_odd_kernel(TRUE_SKY_MORPH_OPEN_KERNEL)
+    morph_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (open_k, open_k)
+    )
+    opened_sky = cv2.morphologyEx(combined, cv2.MORPH_OPEN, morph_kernel)
+
+    min_comp_area_px = int(
+        float(height * width) * TRUE_SKY_MIN_COMPONENT_AREA_RATIO
+    )
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        opened_sky, connectivity=CONNECTED_COMP_CONNECTIVITY
+    )
+    filtered_sky = np.zeros((height, width), dtype=np.uint8)
+    for label_id in range(UNIT_STEP, num_labels):
+        comp_top = int(stats[label_id, cv2.CC_STAT_TOP])
+        comp_area = int(stats[label_id, cv2.CC_STAT_AREA])
+        if comp_top < TRUE_SKY_TOP_TOUCH_PX and comp_area >= min_comp_area_px:
+            filtered_sky[labels == label_id] = int(MAX_PIXEL_VAL)
+
+    return filtered_sky
 
 
 # ==============================================================================
-# 4. 全地貌「宏觀走廊骨架 vs 微觀車輛/行人輪廓分離」結構控制圖調制器
+# 4. 全地貌「真實單目深度四算子最小外科手術」+ 保邊 M-LSD 雙控制圖引擎 (修復 P0-1/P0-2/P1-2)
 # ==============================================================================
+def _apply_four_operator_depth_surgery(
+    raw_scene_depth_bytes: Optional[bytes],
+    orig_bgr: np.ndarray,
+    plan_data: Dict[str, Any],
+    ceiling_expand_px: int = 0,
+) -> Tuple[np.ndarray, float, float, Dict[str, Any]]:
+    """
+    徹底廢除硬編碼假方盒深度圖 (修復 P0-1 & P1-2)：
+    基於本地 DepthAnythingV2 / MiDaS 提取之原圖真實單目深度圖，依四算子執行最小外科空間手術：
+    1. TRUNCATE_TO_LOW_RISE：僅將 SKY_CANVAS [DEMOLISH] 核心深度歸零 (0=無限遠天空，柔順過渡屋頂縫隙)，
+       100% 保留屋頂以下真實騎樓凹凸、街道透視與行人體量 (徹底消滅紅黃平牆與盡頭隧道)。
+    2. KEEP_CANYON_MASS：保留完整真實摩天樓峽谷與前景斑馬線人群深度，以輕量權重 (0.45/0.55) 防止人群蒸發。
+    3. DEMOLISH_TO_WATER_LEVEL：保留遠山脊與岸邊真實深度，僅將 GEOMORPHIC_CHANGE 區域平順為動態錨定岸線之海面斜坡。
+    4. EXTRUDE_HISTORICAL_MASS：以輕量真實前景深度 (0.35/0.45) 錨定地平面。
+    """
+    if not raw_scene_depth_bytes:
+        raise ValueError(
+            "[真實深度契約攔截] 缺少由原圖提取之 raw_scene_depth_bytes，嚴禁退回假方盒深度公式！"
+        )
+
+    raw_depth_gray = cv2.imdecode(
+        np.frombuffer(raw_scene_depth_bytes, np.uint8), cv2.IMREAD_GRAYSCALE
+    )
+    if raw_depth_gray is None:
+        raise ValueError(
+            "[真實深度契約攔截] 無法解碼 raw_scene_depth_bytes，拒絕繼續生成！"
+        )
+
+    height, width = orig_bgr.shape[:COORD_PAIR_LEN]
+    if raw_depth_gray.shape != (height, width):
+        raw_depth_gray = cv2.resize(
+            raw_depth_gray, (width, height), interpolation=cv2.INTER_CUBIC
+        )
+
+    raw_depth_std = round(float(np.std(raw_depth_gray)), ROUND_DIGITS_TWO)
+    depth_f = raw_depth_gray.astype(np.float32)
+
+    policy_matrix = plan_data.get("policy_matrix", {})
+    contracts = plan_data.get("region_contracts", [])
+    vertical_policy = policy_matrix.get(
+        "vertical_mass_policy", "TRUNCATE_TO_LOW_RISE"
+    )
+    max_expand_y = int(height * MAX_DYNAMIC_CEILING_Y_RATIO)
+
+    demolish_mask = np.zeros((height, width), dtype=np.uint8)
+    geomorphic_mask = np.zeros((height, width), dtype=np.uint8)
+    replace_mask = np.zeros((height, width), dtype=np.uint8)
+
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            continue
+        change_op = contract.get("change_operator", "")
+        topo_zone = contract.get("topological_zone", "")
+        poly = _contract_to_pixel_polygon(contract, width, height).copy()
+
+        if change_op == "DEMOLISH":
+            if ceiling_expand_px > 0 and topo_zone == "SKY_CANVAS":
+                # 嚴守黑名單 #3：僅下移非頂邊頂點，永遠鎖死 y = 0.0 貼齊畫布最上緣
+                lower_pts = (
+                    poly[:, FIRST_INDEX, SECOND_INDEX]
+                    > TOP_BORDER_LOCK_TOLERANCE_PX
+                )
+                poly[lower_pts, FIRST_INDEX, SECOND_INDEX] = np.clip(
+                    poly[lower_pts, FIRST_INDEX, SECOND_INDEX]
+                    + ceiling_expand_px,
+                    0,
+                    max_expand_y,
+                )
+            cv2.fillPoly(demolish_mask, [poly], int(MAX_PIXEL_VAL))
+        elif change_op == "GEOMORPHIC_CHANGE":
+            cv2.fillPoly(geomorphic_mask, [poly], int(MAX_PIXEL_VAL))
+        elif change_op == "REPLACE":
+            cv2.fillPoly(replace_mask, [poly], int(MAX_PIXEL_VAL))
+
+    seam_k = _ensure_odd_kernel(DEPTH_SURGERY_SEAM_FEATHER_KERNEL)
+
+    # 手術 A：DEMOLISH 區 (SKY_CANVAS 削頂) 強制核心歸零為無限遠天空，接縫微距柔順過渡
+    demolish_core_mask = np.zeros((height, width), dtype=np.uint8)
+    has_demolish = bool(np.any(demolish_mask > 0))
+    if has_demolish:
+        erode_k = np.ones(
+            (
+                DEPTH_DEMOLISH_CORE_ERODE_KERNEL,
+                DEPTH_DEMOLISH_CORE_ERODE_KERNEL,
+            ),
+            np.uint8,
+        )
+        demolish_core_mask = cv2.erode(
+            demolish_mask, erode_k, iterations=MASK_DILATE_ITERATIONS
+        )
+        soft_demolish = (
+            cv2.GaussianBlur(demolish_mask, (seam_k, seam_k), 0).astype(
+                np.float32
+            )
+            / MAX_PIXEL_VAL
+        )
+        soft_demolish[demolish_core_mask > 0] = 1.0
+        depth_f = depth_f * (1.0 - soft_demolish) + (
+            DEPTH_INFINITE_SKY_VAL * soft_demolish
+        )
+
+    # 手術 B：GEOMORPHIC_CHANGE 區 (填海逆轉水域) 動態對齊真實岸線深度生成自然海面斜坡
+    has_geomorphic = bool(np.any(geomorphic_mask > 0))
+    if has_geomorphic:
+        geo_ys = np.where(geomorphic_mask > 0)[FIRST_INDEX]
+        shore_top_y = int(np.min(geo_ys))
+        sample_y_start = max(0, shore_top_y - WATERFRONT_SHORE_SAMPLE_BAND_PX)
+        if shore_top_y > sample_y_start:
+            shore_sample = raw_depth_gray[sample_y_start:shore_top_y, :]
+            far_depth = float(
+                np.clip(
+                    np.percentile(shore_sample, WATERFRONT_FAR_DEPTH_PERCENTILE),
+                    WATERFRONT_FAR_DEPTH_MIN,
+                    WATERFRONT_FAR_DEPTH_MAX,
+                )
+            )
+        else:
+            far_depth = WATERFRONT_FAR_DEPTH_MIN
+
+        bottom_sample = raw_depth_gray[
+            max(0, height - WATERFRONT_SHORE_SAMPLE_BAND_PX) : height, :
+        ]
+        near_depth = float(
+            np.clip(
+                np.percentile(bottom_sample, WATERFRONT_NEAR_DEPTH_PERCENTILE),
+                WATERFRONT_NEAR_DEPTH_MIN,
+                WATERFRONT_NEAR_DEPTH_MAX,
+            )
+        )
+        if near_depth - far_depth < WATERFRONT_MIN_DEPTH_SPAN:
+            near_depth = min(
+                WATERFRONT_NEAR_DEPTH_MAX,
+                far_depth + WATERFRONT_MIN_DEPTH_SPAN,
+            )
+
+        y_coords = np.arange(height, dtype=np.float32)[:, np.newaxis]
+        t_water = np.clip(
+            (y_coords - float(shore_top_y))
+            / float(max(UNIT_STEP, (height - UNIT_STEP) - shore_top_y)),
+            0.0,
+            1.0,
+        )
+        water_plane = np.broadcast_to(
+            far_depth + (near_depth - far_depth) * t_water, (height, width)
+        )
+        soft_geo = (
+            cv2.GaussianBlur(geomorphic_mask, (seam_k, seam_k), 0).astype(
+                np.float32
+            )
+            / MAX_PIXEL_VAL
+        )
+        depth_f = (soft_geo * water_plane) + ((1.0 - soft_geo) * depth_f)
+
+    depth_u8 = np.clip(depth_f, 0.0, MAX_PIXEL_VAL).astype(np.uint8)
+    depth_bgr = cv2.cvtColor(depth_u8, cv2.COLOR_GRAY2BGR)
+
+    # 依四類全地貌政策匹配真實深度控制權重
+    if vertical_policy == "DEMOLISH_TO_WATER_LEVEL":
+        rec_depth_strength = DEPTH_STRENGTH_WATERFRONT
+        rec_depth_end_pct = DEPTH_END_PCT_WATERFRONT
+    elif vertical_policy == "KEEP_CANYON_MASS":
+        rec_depth_strength = DEPTH_STRENGTH_CANYON
+        rec_depth_end_pct = DEPTH_END_PCT_CANYON
+    elif vertical_policy == "EXTRUDE_HISTORICAL_MASS":
+        rec_depth_strength = DEPTH_STRENGTH_EXTRUDE
+        rec_depth_end_pct = DEPTH_END_PCT_EXTRUDE
+    else:
+        rec_depth_strength = DEPTH_STRENGTH_TRUNCATE
+        rec_depth_end_pct = DEPTH_END_PCT_TRUNCATE
+
+    # Depth-Contract 空間錨定審計指標
+    pure_replace_mask = cv2.bitwise_and(
+        replace_mask, cv2.bitwise_not(demolish_mask)
+    )
+    replace_depth_std = (
+        round(float(np.std(depth_u8[pure_replace_mask > 0])), ROUND_DIGITS_TWO)
+        if np.any(pure_replace_mask > 0)
+        else raw_depth_std
+    )
+    demolish_core_mean = (
+        round(
+            float(np.mean(depth_u8[demolish_core_mask > 0])), ROUND_DIGITS_TWO
+        )
+        if np.any(demolish_core_mask > 0)
+        else 0.0
+    )
+    demolish_zeroed_ok = (not has_demolish) or (
+        demolish_core_mean <= MAX_DEMOLISH_CORE_MEAN_DEPTH
+    )
+    replace_texture_ok = replace_depth_std >= MIN_REAL_REPLACE_DEPTH_STD
+
+    depth_surgery_audit: Dict[str, Any] = {
+        "source_mode": "REAL_MONOCULAR_DEPTH_SURGERY",
+        "vertical_mass_policy": vertical_policy,
+        "raw_depth_std": raw_depth_std,
+        "replace_zones_depth_std": replace_depth_std,
+        "min_required_replace_depth_std": MIN_REAL_REPLACE_DEPTH_STD,
+        "has_demolish_zone": has_demolish,
+        "demolish_core_mean_depth": demolish_core_mean,
+        "max_allowed_demolish_core_depth": MAX_DEMOLISH_CORE_MEAN_DEPTH,
+        "has_geomorphic_zone": has_geomorphic,
+        "depth_surgery_valid": bool(demolish_zeroed_ok and replace_texture_ok),
+    }
+
+    return depth_bgr, rec_depth_strength, rec_depth_end_pct, depth_surgery_audit
+
+
 def _synthesize_frequency_modulated_control_map(
     orig_bgr: np.ndarray,
     plan_data: Dict[str, Any],
@@ -569,21 +975,15 @@ def _synthesize_frequency_modulated_control_map(
     ceiling_expand_px: int = 0,
 ) -> Tuple[np.ndarray, int, int, int]:
     """
-    v10.5 全地貌結構控制圖調制器 (遵守黑名單 #3 & #7)：
-    1. DEMOLISH 與 GEOMORPHIC_CHANGE 區域：100% 抹除現代高樓或填海建築結構線，且嚴格鎖死 y=0.0 頂邊不動！
-    2. STREET_CORRIDOR 區域：使用輕量 5x5 中值濾波與雙邊濾波，平滑現代車頭燈與行人衣著細碎紋理，
-       同時保留地面 2~4px 寬的電車路軌與馬路邊界收斂主線。
-    3. LEFT/RIGHT/CENTRAL_FACADE 區域：
-       - TRUNCATE_TO_LOW_RISE：抑制現代高樓密集垂直鋁窗與竹棚線，保留水平騎樓層線。
-       - KEEP_CANYON_MASS：保留摩天大廈主體外框與天際線，平滑內部 LED 文字細格。
+    全地貌保邊 M-LSD 結構控制圖調制器 (修復 P0-2 & P0-4，嚴守黑名單 #3 & #7)：
+    1. DEMOLISH 與 GEOMORPHIC_CHANGE 區域：100% 抹除現代高樓或填海建築結構線，
+       收緊屋頂消線羽化至 9px，並嚴格鎖死 y = 0.0 頂邊不動。
+    2. 全幅改用保邊雙邊濾波 (bilateralFilter)，徹底移除油畫化 7x7 中值濾波與抹平電車軌的 15x15 中值濾波。
+    3. STREET_CORRIDOR 僅施以輕量 3x3 中值濾除單點噪訊，完整保留 2~4px 電車雙軌與道路收斂主線。
     """
-    height, width = orig_bgr.shape[:2]
-    policy_matrix = plan_data.get("policy_matrix", {})
+    height, width = orig_bgr.shape[:COORD_PAIR_LEN]
     geo_profile = plan_data.get("geography_profile", {})
     contracts = plan_data.get("region_contracts", [])
-    vertical_policy = policy_matrix.get(
-        "vertical_mass_policy", "TRUNCATE_TO_LOW_RISE"
-    )
 
     max_arch_ratio = float(
         geo_profile.get(
@@ -612,8 +1012,8 @@ def _synthesize_frequency_modulated_control_map(
     vp_y_ratio = float(
         geo_profile.get("vanishing_point_y_ratio", DEFAULT_VANISHING_POINT_Y)
     )
-    vp_x = int(np.clip(vp_x_ratio * width, 0, width - 1))
-    vp_y = int(np.clip(vp_y_ratio * height, 0, height - 1))
+    vp_x = int(np.clip(vp_x_ratio * width, 0, width - UNIT_STEP))
+    vp_y = int(np.clip(vp_y_ratio * height, 0, height - UNIT_STEP))
 
     preserved_structure_bgr = cv2.bilateralFilter(
         orig_bgr,
@@ -621,23 +1021,6 @@ def _synthesize_frequency_modulated_control_map(
         BILATERAL_SIGMA_COLOR,
         BILATERAL_SIGMA_SPACE,
     )
-
-    if vertical_policy == "TRUNCATE_TO_LOW_RISE":
-        facade_damp_bottom_y = max(
-            ceiling_y + MIN_CEILING_MARGIN_PX,
-            int(height * FACADE_DAMPING_BOTTOM_Y_RATIO),
-        )
-        kw = _ensure_odd_kernel(MESO_VERTICAL_DAMPING_KERNEL_W)
-        kh = _ensure_odd_kernel(MESO_VERTICAL_DAMPING_KERNEL_H)
-        damped_meso = cv2.GaussianBlur(preserved_structure_bgr, (kw, kh), 0)
-        preserved_structure_bgr[0:facade_damp_bottom_y, :] = damped_meso[
-            0:facade_damp_bottom_y, :
-        ]
-    else:
-        canyon_med_k = _ensure_odd_kernel(CANYON_BILLBOARD_MEDIAN_BLUR_K)
-        preserved_structure_bgr = cv2.medianBlur(
-            preserved_structure_bgr, canyon_med_k
-        )
 
     street_zone_mask = np.zeros((height, width), dtype=np.uint8)
     erase_line_mask = np.zeros((height, width), dtype=np.uint8)
@@ -651,27 +1034,34 @@ def _synthesize_frequency_modulated_control_map(
 
         if change_op in ("DEMOLISH", "GEOMORPHIC_CHANGE"):
             if ceiling_expand_px > 0 and topo_zone == "SKY_CANVAS":
-                # 防輪迴黑名單 #3：僅下移非頂邊之包絡線下緣頂點，永遠鎖死 y=0.0 頂邊！
-                lower_pts = poly[:, 0, 1] > TOP_BORDER_LOCK_TOLERANCE_PX
-                poly[lower_pts, 0, 1] = np.clip(
-                    poly[lower_pts, 0, 1] + ceiling_expand_px, 0, max_expand_y
+                lower_pts = (
+                    poly[:, FIRST_INDEX, SECOND_INDEX]
+                    > TOP_BORDER_LOCK_TOLERANCE_PX
+                )
+                poly[lower_pts, FIRST_INDEX, SECOND_INDEX] = np.clip(
+                    poly[lower_pts, FIRST_INDEX, SECOND_INDEX]
+                    + ceiling_expand_px,
+                    0,
+                    max_expand_y,
                 )
             cv2.fillPoly(erase_line_mask, [poly], int(MAX_PIXEL_VAL))
         elif topo_zone == "STREET_CORRIDOR":
             cv2.fillPoly(street_zone_mask, [poly], int(MAX_PIXEL_VAL))
 
     if np.any(street_zone_mask > 0):
-        med_k = _ensure_odd_kernel(MICRO_ENTITY_MEDIAN_BLUR_K)
-        macro_street = cv2.medianBlur(preserved_structure_bgr, med_k)
-        preserved_structure_bgr[street_zone_mask > 0] = macro_street[
+        med_k = _ensure_odd_kernel(STREET_MICRO_NOISE_MEDIAN_K)
+        clean_street = cv2.medianBlur(preserved_structure_bgr, med_k)
+        preserved_structure_bgr[street_zone_mask > 0] = clean_street[
             street_zone_mask > 0
         ]
 
-    row_mean_bgr = np.mean(orig_bgr, axis=1, keepdims=True).astype(np.uint8)
-    horizontally_uniform_bgr = np.repeat(row_mean_bgr, width, axis=1)
+    row_mean_bgr = np.mean(orig_bgr, axis=SECOND_INDEX, keepdims=True).astype(
+        np.uint8
+    )
+    horizontally_uniform_bgr = np.repeat(row_mean_bgr, width, axis=SECOND_INDEX)
     v_blur_k = _ensure_odd_kernel(ERASE_VERTICAL_SMOOTH_KERNEL)
     erased_geometry_bgr = cv2.GaussianBlur(
-        horizontally_uniform_bgr, (1, v_blur_k), 0
+        horizontally_uniform_bgr, (UNIT_STEP, v_blur_k), 0
     )
 
     erase_line_mask = cv2.bitwise_and(
@@ -695,20 +1085,21 @@ def _synthesize_frequency_modulated_control_map(
 
 
 # ==============================================================================
-# 5. Stage 2 核心引擎 A：純淨基底 + 嚴格純二值遮罩 (0/255) 張量生成
+# 5. Stage 2 核心引擎 A：四算子嚴格契約純二值遮罩 (0/255) + 真實深度手術雙張量
 # ==============================================================================
 def build_unified_global_tensors(
     image_bytes: bytes,
     plan_data: Dict[str, Any],
+    raw_scene_depth_bytes: Optional[bytes] = None,
     adaptive_feedback: Optional[Dict[str, Any]] = None,
     best_candidate_bytes: Optional[bytes] = None,
 ) -> DecoupledLayerTensors:
     """
-    v10.5 單一真實純二值遮罩建構器 (遵守黑名單 #1, #2, #8)：
-    1. 徹底拔除畫布預塗色塊與隱藏鎖定遮罩：Pass 1 直接送入純淨標準化原圖給 Node 10 VAEEncodeForInpaint。
-    2. composite_lock_mask 嚴格只記錄 change_operator == 'KEEP' 的跨時代不變區 (僅此區從現代原圖貼回)。
-    3. 重試輪次若存在已合格之非 KEEP 分區，僅從 best_candidate_bytes 繼承保護，絕不從現代原圖貼回！
-    4. inpaint_noise_mask 嚴格純二值化 (僅含 0 與 255，灰階洩漏 = 0.0%)。
+    嚴格四算子契約純二值遮罩與雙 ControlNet (M-LSD + Real Monocular Depth Surgery) 張量建構器：
+    1. 唯有 change_operator == 'KEEP' 才允許進入 composite_lock_mask (黑名單 #2)。
+    2. DEMOLISH 與 GEOMORPHIC_CHANGE 區域嚴禁寫入 composite_lock_mask，維持 100% 255 重繪。
+    3. 重試輪次若存在已合格之非 KEEP 分區，僅從 best_candidate_bytes 繼承保護 (黑名單 #8)。
+    4. 對真實單目深度圖執行四算子手術並輸出 depth_surgery_audit 供生成前閉環硬性閘門查核。
     """
     orig_bgr = cv2.imdecode(
         np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -716,15 +1107,13 @@ def build_unified_global_tensors(
     if orig_bgr is None:
         raise ValueError("無法解碼輸入影像以建立全域錨定張量")
 
-    height, width = orig_bgr.shape[:2]
+    height, width = orig_bgr.shape[:COORD_PAIR_LEN]
+    total_px = float(height * width)
     policy_matrix = plan_data.get("policy_matrix", {})
     contracts = plan_data.get("region_contracts", [])
 
     vertical_policy = policy_matrix.get(
         "vertical_mass_policy", "TRUNCATE_TO_LOW_RISE"
-    )
-    backdrop_policy = policy_matrix.get(
-        "backdrop_sky_policy", "RELEASE_UPPER_SKY"
     )
 
     retry_idx = 0
@@ -747,8 +1136,10 @@ def build_unified_global_tensors(
         if decoded_cand is not None and decoded_cand.shape == orig_bgr.shape:
             candidate_bgr = decoded_cand
 
-    composite_lock_mask = np.zeros((height, width), dtype=np.uint8)
+    keep_sky_lock_mask = np.zeros((height, width), dtype=np.uint8)
+    keep_terrain_lock_mask = np.zeros((height, width), dtype=np.uint8)
     candidate_verified_lock_mask = np.zeros((height, width), dtype=np.uint8)
+    active_demolish_mask = np.zeros((height, width), dtype=np.uint8)
     active_region_ids: List[str] = []
     active_zones: List[str] = []
 
@@ -776,17 +1167,14 @@ def build_unified_global_tensors(
         )
 
         if is_true_keep_zone:
-            if (
-                topo_zone == "SKY_CANVAS"
-                and backdrop_policy == "KEEP_EXISTING_SKY"
-            ):
+            if topo_zone == "SKY_CANVAS":
                 true_sky = _extract_true_sky_lock_mask(orig_bgr, poly_mask)
-                composite_lock_mask = cv2.bitwise_or(
-                    composite_lock_mask, true_sky
+                keep_sky_lock_mask = cv2.bitwise_or(
+                    keep_sky_lock_mask, true_sky
                 )
             else:
-                composite_lock_mask = cv2.bitwise_or(
-                    composite_lock_mask, poly_mask
+                keep_terrain_lock_mask = cv2.bitwise_or(
+                    keep_terrain_lock_mask, poly_mask
                 )
         elif (
             retry_idx > 0
@@ -797,9 +1185,17 @@ def build_unified_global_tensors(
                 candidate_verified_lock_mask, poly_mask
             )
         else:
+            if change_op == "DEMOLISH":
+                active_demolish_mask = cv2.bitwise_or(
+                    active_demolish_mask, poly_mask
+                )
             active_region_ids.append(contract.get("region_id", "region"))
             if topo_zone and topo_zone not in active_zones:
                 active_zones.append(topo_zone)
+
+    composite_lock_mask = cv2.bitwise_or(
+        keep_sky_lock_mask, keep_terrain_lock_mask
+    )
 
     ceiling_expand_px = (
         int(height * ADAPTIVE_CEILING_EXPAND_RATIO * retry_idx)
@@ -807,7 +1203,6 @@ def build_unified_global_tensors(
         else 0
     )
 
-    # 純淨基底畫布 (黑名單 #2：絕不預塗人工藍色或水體色塊)
     prepared_base_bgr = orig_bgr.copy()
     if candidate_bgr is not None and np.any(candidate_verified_lock_mask > 0):
         prepared_base_bgr[candidate_verified_lock_mask > 0] = candidate_bgr[
@@ -824,24 +1219,66 @@ def build_unified_global_tensors(
         composite_lock_mask,
         ceiling_expand_px=ceiling_expand_px,
     )
+    depth_map, base_depth_strength, base_depth_end_pct, depth_surgery_audit = (
+        _apply_four_operator_depth_surgery(
+            raw_scene_depth_bytes=raw_scene_depth_bytes,
+            orig_bgr=orig_bgr,
+            plan_data=plan_data,
+            ceiling_expand_px=ceiling_expand_px,
+        )
+    )
 
-    # 嚴格純二值遮罩 (0=鎖定, 255=重繪；零 1~254 灰階洩漏)
     if np.any(total_zero_noise_mask > 0):
         dilate_k = np.ones((TIER2_DILATE_KERNEL, TIER2_DILATE_KERNEL), np.uint8)
         expanded_lock = cv2.dilate(
             total_zero_noise_mask, dilate_k, iterations=MASK_DILATE_ITERATIONS
         )
+        if np.any(active_demolish_mask > 0):
+            expanded_lock = cv2.bitwise_and(
+                expanded_lock, cv2.bitwise_not(active_demolish_mask)
+            )
         inpaint_mask = _binarize_mask_strict(cv2.bitwise_not(expanded_lock))
     else:
         inpaint_mask = np.full(
             (height, width), BINARY_MASK_FULL_REWRITE, dtype=np.uint8
         )
 
+    demolish_unexpected_mask = cv2.bitwise_and(
+        active_demolish_mask,
+        cv2.bitwise_or(
+            composite_lock_mask,
+            (inpaint_mask == BINARY_MASK_ZERO_LOCK).astype(np.uint8)
+            * int(MAX_PIXEL_VAL),
+        ),
+    )
+    lock_source_breakdown_pct: Dict[str, float] = {
+        "keep_sky_pct": round(
+            (float(np.count_nonzero(keep_sky_lock_mask)) / total_px)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "keep_terrain_ridgeline_pct": round(
+            (float(np.count_nonzero(keep_terrain_lock_mask)) / total_px)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "retry_verified_candidate_pct": round(
+            (float(np.count_nonzero(candidate_verified_lock_mask)) / total_px)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "demolish_unexpected_pct": round(
+            (float(np.count_nonzero(demolish_unexpected_mask)) / total_px)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_FOUR,
+        ),
+    }
+
     if vertical_policy == "DEMOLISH_TO_WATER_LEVEL":
         base_denoise = GLOBAL_DENOISE_DEMOLISH
         base_strength = CTRL_STRENGTH_DEMOLISH
         base_end_pct = CTRL_END_PCT_DEMOLISH
-    elif vertical_policy == "KEEP_CANYON_MASS":
+    elif vertical_policy in ("KEEP_CANYON_MASS", "EXTRUDE_HISTORICAL_MASS"):
         base_denoise = GLOBAL_DENOISE_CANYON_RESTYLE
         base_strength = CTRL_STRENGTH_CANYON
         base_end_pct = CTRL_END_PCT_CANYON
@@ -869,43 +1306,70 @@ def build_unified_global_tensors(
         MIN_ADAPTIVE_CTRL_END_PCT,
         base_end_pct - (retry_idx * ADAPTIVE_CTRL_END_PCT_STEP),
     )
+    if base_depth_strength > MIN_ACTIVE_DEPTH_STRENGTH:
+        rec_depth_strength = min(
+            MAX_ADAPTIVE_DEPTH_STRENGTH,
+            base_depth_strength + (retry_idx * ADAPTIVE_DEPTH_STRENGTH_BOOST),
+        )
+    else:
+        rec_depth_strength = MIN_ACTIVE_DEPTH_STRENGTH
+    rec_depth_end_pct = base_depth_end_pct
+
     rec_ipa_weight = min(
         MAX_ADAPTIVE_IPADAPTER_WEIGHT,
         base_ipa_weight + (retry_idx * ADAPTIVE_IPADAPTER_WEIGHT_BOOST),
     )
 
-    total_px = float(height * width)
-    protected_ratio = float(
-        np.sum(inpaint_mask == BINARY_MASK_ZERO_LOCK)
-    ) / total_px
-    rewrite_ratio = float(
-        np.sum(inpaint_mask == BINARY_MASK_FULL_REWRITE)
-    ) / total_px
+    protected_ratio = (
+        float(np.sum(inpaint_mask == BINARY_MASK_ZERO_LOCK)) / total_px
+    )
+    rewrite_ratio = (
+        float(np.sum(inpaint_mask == BINARY_MASK_FULL_REWRITE)) / total_px
+    )
 
     logger.info(
-        f"🌐 [Stage 2 純二值遮罩與宏觀控制張量] 白(重繪255): {rewrite_ratio * PERCENTAGE_SCALE:.1f}% | "
-        f"黑(鎖定0): {protected_ratio * PERCENTAGE_SCALE:.1f}% | 透視天際包絡 Y={ceiling_y}px | "
-        f"Denoise={rec_denoise:.2f} | CtrlStrength={rec_strength:.2f} (EndPct={rec_end_pct:.2f}) | "
-        f"IPAdapterWeight={rec_ipa_weight:.2f}"
+        f"🌐 [Stage 2 純二值遮罩與真實深度雙張量] 白(重繪255): {rewrite_ratio * PERCENTAGE_SCALE:.1f}% | "
+        f"黑(鎖定0): {protected_ratio * PERCENTAGE_SCALE:.1f}% | 鎖定溯源: {lock_source_breakdown_pct} | "
+        f"深度手術審計: valid={depth_surgery_audit['depth_surgery_valid']} "
+        f"(ReplaceStd={depth_surgery_audit['replace_zones_depth_std']}, DemolishCoreMean={depth_surgery_audit['demolish_core_mean_depth']}) | "
+        f"透視天際包絡 Y={ceiling_y}px | Denoise={rec_denoise:.2f} | "
+        f"M-LSD={rec_strength:.2f} (EndPct={rec_end_pct:.2f}) | "
+        f"RealDepth={rec_depth_strength:.2f} (EndPct={rec_depth_end_pct:.2f})"
     )
 
     _, base_buf = cv2.imencode(".png", prepared_base_bgr)
     _, inpaint_buf = cv2.imencode(".png", inpaint_mask)
     _, ctrl_buf = cv2.imencode(".png", structural_map)
+    _, depth_buf = cv2.imencode(".png", depth_map)
     _, lock_buf = cv2.imencode(".png", composite_lock_mask)
 
     return {
         "prepared_base_canvas_bytes": base_buf.tobytes(),
         "inpaint_noise_mask_bytes": inpaint_buf.tobytes(),
         "structural_control_map_bytes": ctrl_buf.tobytes(),
+        "depth_control_map_bytes": depth_buf.tobytes(),
         "composite_protection_mask_bytes": lock_buf.tobytes(),
-        "recommended_denoise": round(rec_denoise, 2),
-        "recommended_controlnet_strength": round(rec_strength, 2),
-        "recommended_controlnet_end_percent": round(rec_end_pct, 2),
-        "recommended_ipadapter_weight": round(rec_ipa_weight, 2),
-        "recommended_ipadapter_end_at": round(base_ipa_end_at, 2),
-        "rewrite_coverage_ratio": round(rewrite_ratio, 4),
-        "protected_coverage_ratio": round(protected_ratio, 4),
+        "lock_source_breakdown_pct": lock_source_breakdown_pct,
+        "depth_surgery_audit": depth_surgery_audit,
+        "recommended_denoise": round(rec_denoise, ROUND_DIGITS_TWO),
+        "recommended_controlnet_strength": round(
+            rec_strength, ROUND_DIGITS_TWO
+        ),
+        "recommended_controlnet_end_percent": round(
+            rec_end_pct, ROUND_DIGITS_TWO
+        ),
+        "recommended_depth_controlnet_strength": round(
+            rec_depth_strength, ROUND_DIGITS_TWO
+        ),
+        "recommended_depth_controlnet_end_percent": round(
+            rec_depth_end_pct, ROUND_DIGITS_TWO
+        ),
+        "recommended_ipadapter_weight": round(rec_ipa_weight, ROUND_DIGITS_TWO),
+        "recommended_ipadapter_end_at": round(
+            base_ipa_end_at, ROUND_DIGITS_TWO
+        ),
+        "rewrite_coverage_ratio": round(rewrite_ratio, ROUND_DIGITS_FOUR),
+        "protected_coverage_ratio": round(protected_ratio, ROUND_DIGITS_FOUR),
         "allowed_max_repair_ratio": 1.0,
         "active_region_ids": active_region_ids or ["ALL_ACTIVE_ZONES"],
         "repaired_topological_zones": active_zones,
@@ -913,7 +1377,7 @@ def build_unified_global_tensors(
 
 
 # ==============================================================================
-# 6. Stage 2 核心引擎 B：P1 多缺陷聯合局部修補張量生成 (嚴格純二值 0/255)
+# 6. Stage 2 核心引擎 B：P1 多缺陷聯合局部修補張量生成 (嚴格四算子契約 + 真實深度同步)
 # ==============================================================================
 def select_single_priority_defect_zone(
     primary_defect_zone: str,
@@ -936,7 +1400,7 @@ def select_single_priority_defect_zone(
         if c not in already_repaired_zones:
             return c
 
-    return candidates[0] if candidates else "STREET_CORRIDOR"
+    return candidates[FIRST_INDEX] if candidates else "STREET_CORRIDOR"
 
 
 def build_targeted_repair_tensors(
@@ -945,6 +1409,7 @@ def build_targeted_repair_tensors(
     plan_data: Dict[str, Any],
     failed_region_ids: List[str],
     failed_topological_zones: List[str],
+    raw_scene_depth_bytes: Optional[bytes] = None,
     target_single_zone: Optional[str] = None,
 ) -> DecoupledLayerTensors:
     canvas_bgr = cv2.imdecode(
@@ -956,38 +1421,47 @@ def build_targeted_repair_tensors(
     if canvas_bgr is None or orig_bgr is None:
         raise ValueError("無法解碼影像以建立局部精準修補張量")
 
-    height, width = canvas_bgr.shape[:2]
+    height, width = canvas_bgr.shape[:COORD_PAIR_LEN]
     total_pixels = float(height * width)
     contracts = plan_data.get("region_contracts", [])
-    policy_matrix = plan_data.get("policy_matrix", {})
-    backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
 
-    composite_lock_mask = np.zeros((height, width), dtype=np.uint8)
+    keep_sky_lock_mask = np.zeros((height, width), dtype=np.uint8)
+    keep_terrain_lock_mask = np.zeros((height, width), dtype=np.uint8)
+
     for contract in contracts:
-        if (
-            contract.get("change_operator") == "KEEP"
-            or contract.get("action_type") == "DETERMINISTIC_LOCK"
-        ):
-            poly = _contract_to_pixel_polygon(contract, width, height)
-            poly_mask = np.zeros((height, width), dtype=np.uint8)
-            cv2.fillPoly(poly_mask, [poly], int(MAX_PIXEL_VAL))
-            if (
-                contract.get("topological_zone") == "SKY_CANVAS"
-                and backdrop_policy == "KEEP_EXISTING_SKY"
-            ):
+        if not isinstance(contract, dict):
+            continue
+        c_op = contract.get("change_operator", "")
+        c_act = contract.get("action_type", "")
+        c_zone = contract.get("topological_zone", "")
+        poly = _contract_to_pixel_polygon(contract, width, height)
+        poly_mask = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillPoly(poly_mask, [poly], int(MAX_PIXEL_VAL))
+
+        if c_op == "KEEP" or c_act == "DETERMINISTIC_LOCK":
+            if c_zone == "SKY_CANVAS":
                 true_sky = _extract_true_sky_lock_mask(orig_bgr, poly_mask)
-                composite_lock_mask = cv2.bitwise_or(
-                    composite_lock_mask, true_sky
+                keep_sky_lock_mask = cv2.bitwise_or(
+                    keep_sky_lock_mask, true_sky
                 )
             else:
-                composite_lock_mask = cv2.bitwise_or(
-                    composite_lock_mask, poly_mask
+                keep_terrain_lock_mask = cv2.bitwise_or(
+                    keep_terrain_lock_mask, poly_mask
                 )
+
+    composite_lock_mask = cv2.bitwise_or(
+        keep_sky_lock_mask, keep_terrain_lock_mask
+    )
 
     structural_map, vp_x, vp_y, ceiling_y = (
         _synthesize_frequency_modulated_control_map(
             orig_bgr, plan_data, composite_lock_mask
         )
+    )
+    depth_map, _, _, depth_surgery_audit = _apply_four_operator_depth_surgery(
+        raw_scene_depth_bytes=raw_scene_depth_bytes,
+        orig_bgr=orig_bgr,
+        plan_data=plan_data,
     )
 
     ordered_targets: List[str] = []
@@ -1000,11 +1474,13 @@ def build_targeted_repair_tensors(
         ordered_targets = ["STREET_CORRIDOR"]
 
     repair_mask = np.zeros((height, width), dtype=np.uint8)
+    active_demolish_mask = np.zeros((height, width), dtype=np.uint8)
     matched_region_ids: List[str] = []
     included_zones: List[str] = []
 
     for z_name in ordered_targets:
         zone_mask = np.zeros((height, width), dtype=np.uint8)
+        zone_demolish_mask = np.zeros((height, width), dtype=np.uint8)
         zone_ids: List[str] = []
         for contract in contracts:
             if (
@@ -1014,11 +1490,11 @@ def build_targeted_repair_tensors(
                 continue
             c_id = contract.get("region_id", "")
             c_zone = contract.get("topological_zone", "")
-            if c_zone == z_name or (
-                failed_region_ids and c_id in failed_region_ids
-            ):
+            if c_zone == z_name:
                 poly = _contract_to_pixel_polygon(contract, width, height)
                 cv2.fillPoly(zone_mask, [poly], int(MAX_PIXEL_VAL))
+                if contract.get("change_operator") == "DEMOLISH":
+                    cv2.fillPoly(zone_demolish_mask, [poly], int(MAX_PIXEL_VAL))
                 zone_ids.append(c_id or z_name)
 
         if not np.any(zone_mask > 0):
@@ -1030,6 +1506,7 @@ def build_targeted_repair_tensors(
                 MIN_CEILING_MARGIN_PX,
                 int(width * FALLBACK_CORRIDOR_HALF_W_RATIO),
             )
+            half_corridor = corridor_half_w // HALF_DIVISOR
             if z_name == "SKY_CANVAS":
                 pts = [[0, 0], [width, 0], [width, ceiling_y], [0, ceiling_y]]
             elif z_name == "STREET_CORRIDOR":
@@ -1042,16 +1519,16 @@ def build_targeted_repair_tensors(
             elif z_name == "LEFT_FACADE":
                 pts = [
                     [0, 0],
-                    [max(1, vp_x - corridor_half_w // 2), ceiling_y],
-                    [max(1, vp_x - corridor_half_w // 2), road_top_y],
+                    [max(UNIT_STEP, vp_x - half_corridor), ceiling_y],
+                    [max(UNIT_STEP, vp_x - half_corridor), road_top_y],
                     [0, height],
                 ]
             elif z_name == "RIGHT_FACADE":
                 pts = [
-                    [min(width - 1, vp_x + corridor_half_w // 2), ceiling_y],
+                    [min(width - UNIT_STEP, vp_x + half_corridor), ceiling_y],
                     [width, 0],
                     [width, height],
-                    [min(width - 1, vp_x + corridor_half_w // 2), road_top_y],
+                    [min(width - UNIT_STEP, vp_x + half_corridor), road_top_y],
                 ]
             else:
                 pad_x = max(
@@ -1064,7 +1541,9 @@ def build_targeted_repair_tensors(
                     [min(width, vp_x + pad_x), road_top_y],
                     [max(0, vp_x - pad_x), road_top_y],
                 ]
-            fallback_poly = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+            fallback_poly = np.array(pts, dtype=np.int32).reshape(
+                (-1, UNIT_STEP, COORD_PAIR_LEN)
+            )
             cv2.fillPoly(zone_mask, [fallback_poly], int(MAX_PIXEL_VAL))
             zone_ids.append(z_name)
 
@@ -1080,6 +1559,10 @@ def build_targeted_repair_tensors(
             <= MAX_JOINT_REPAIR_AREA_RATIO - REPAIR_ENVELOPE_MARGIN
         ):
             repair_mask = candidate_union
+            active_demolish_mask = cv2.bitwise_or(
+                active_demolish_mask,
+                cv2.bitwise_and(zone_demolish_mask, zone_mask),
+            )
             included_zones.append(z_name)
             matched_region_ids.extend(zone_ids)
 
@@ -1094,13 +1577,57 @@ def build_targeted_repair_tensors(
     expanded_lock = cv2.dilate(
         composite_lock_mask, lock_dilate_k, iterations=MASK_DILATE_ITERATIONS
     )
+    if np.any(active_demolish_mask > 0):
+        expanded_lock = cv2.bitwise_and(
+            expanded_lock, cv2.bitwise_not(active_demolish_mask)
+        )
     repair_mask = cv2.bitwise_and(repair_mask, cv2.bitwise_not(expanded_lock))
     binary_repair_mask = _binarize_mask_strict(repair_mask)
 
-    rewrite_ratio = float(
-        np.sum(binary_repair_mask == BINARY_MASK_FULL_REWRITE)
-    ) / total_pixels
+    retry_locked_mask = cv2.bitwise_and(
+        (binary_repair_mask == BINARY_MASK_ZERO_LOCK).astype(np.uint8)
+        * int(MAX_PIXEL_VAL),
+        cv2.bitwise_not(composite_lock_mask),
+    )
+    demolish_unexpected_mask = cv2.bitwise_and(
+        active_demolish_mask,
+        cv2.bitwise_or(
+            composite_lock_mask,
+            (binary_repair_mask == BINARY_MASK_ZERO_LOCK).astype(np.uint8)
+            * int(MAX_PIXEL_VAL),
+        ),
+    )
+    lock_source_breakdown_pct: Dict[str, float] = {
+        "keep_sky_pct": round(
+            (float(np.count_nonzero(keep_sky_lock_mask)) / total_pixels)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "keep_terrain_ridgeline_pct": round(
+            (float(np.count_nonzero(keep_terrain_lock_mask)) / total_pixels)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "retry_verified_candidate_pct": round(
+            (float(np.count_nonzero(retry_locked_mask)) / total_pixels)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_TWO,
+        ),
+        "demolish_unexpected_pct": round(
+            (float(np.count_nonzero(demolish_unexpected_mask)) / total_pixels)
+            * PERCENTAGE_SCALE,
+            ROUND_DIGITS_FOUR,
+        ),
+    }
+
+    rewrite_ratio = (
+        float(np.sum(binary_repair_mask == BINARY_MASK_FULL_REWRITE))
+        / total_pixels
+    )
     protected_ratio = 1.0 - rewrite_ratio
+
+    rec_depth_strength = DEPTH_STRENGTH_TARGETED_REPAIR
+    rec_depth_end_pct = DEPTH_END_PCT_TARGETED_REPAIR
 
     base_ipa_weight = float(
         plan_data.get("ipadapter_weight", DEFAULT_IPADAPTER_WEIGHT)
@@ -1112,26 +1639,41 @@ def build_targeted_repair_tensors(
     logger.info(
         f"🎯 [P1 聯合局部精準修補張量] 修補分區: {included_zones} (IDs={matched_region_ids}) | "
         f"白(重繪255): {rewrite_ratio * PERCENTAGE_SCALE:.1f}% (<={MAX_JOINT_REPAIR_AREA_RATIO * PERCENTAGE_SCALE:.0f}% 上限合規) | "
-        f"黑(鎖定0): {protected_ratio * PERCENTAGE_SCALE:.1f}%"
+        f"黑(鎖定0): {protected_ratio * PERCENTAGE_SCALE:.1f}% | RealDepth={rec_depth_strength:.2f} | "
+        f"鎖定溯源: {lock_source_breakdown_pct}"
     )
 
     _, base_buf = cv2.imencode(".png", canvas_bgr)
     _, inpaint_buf = cv2.imencode(".png", binary_repair_mask)
     _, ctrl_buf = cv2.imencode(".png", structural_map)
+    _, depth_buf = cv2.imencode(".png", depth_map)
     _, lock_buf = cv2.imencode(".png", composite_lock_mask)
 
     return {
         "prepared_base_canvas_bytes": base_buf.tobytes(),
         "inpaint_noise_mask_bytes": inpaint_buf.tobytes(),
         "structural_control_map_bytes": ctrl_buf.tobytes(),
+        "depth_control_map_bytes": depth_buf.tobytes(),
         "composite_protection_mask_bytes": lock_buf.tobytes(),
+        "lock_source_breakdown_pct": lock_source_breakdown_pct,
+        "depth_surgery_audit": depth_surgery_audit,
         "recommended_denoise": TARGETED_REPAIR_DENOISE,
         "recommended_controlnet_strength": CTRL_STRENGTH_TARGETED_REPAIR,
         "recommended_controlnet_end_percent": CTRL_END_PCT_TARGETED_REPAIR,
-        "recommended_ipadapter_weight": round(base_ipa_weight, 2),
-        "recommended_ipadapter_end_at": round(base_ipa_end_at, 2),
-        "rewrite_coverage_ratio": round(rewrite_ratio, 4),
-        "protected_coverage_ratio": round(protected_ratio, 4),
+        "recommended_depth_controlnet_strength": round(
+            rec_depth_strength, ROUND_DIGITS_TWO
+        ),
+        "recommended_depth_controlnet_end_percent": round(
+            rec_depth_end_pct, ROUND_DIGITS_TWO
+        ),
+        "recommended_ipadapter_weight": round(
+            base_ipa_weight, ROUND_DIGITS_TWO
+        ),
+        "recommended_ipadapter_end_at": round(
+            base_ipa_end_at, ROUND_DIGITS_TWO
+        ),
+        "rewrite_coverage_ratio": round(rewrite_ratio, ROUND_DIGITS_FOUR),
+        "protected_coverage_ratio": round(protected_ratio, ROUND_DIGITS_FOUR),
         "allowed_max_repair_ratio": MAX_JOINT_REPAIR_AREA_RATIO,
         "active_region_ids": matched_region_ids,
         "repaired_topological_zones": included_zones,
@@ -1141,26 +1683,31 @@ def build_targeted_repair_tensors(
 def build_layer_tensors(
     image_bytes: bytes,
     plan_data: Dict[str, Any],
+    raw_scene_depth_bytes: Optional[bytes] = None,
     target_layer_index: Optional[int] = None,
 ) -> DecoupledLayerTensors:
-    return build_unified_global_tensors(image_bytes, plan_data)
+    return build_unified_global_tensors(
+        image_bytes=image_bytes,
+        plan_data=plan_data,
+        raw_scene_depth_bytes=raw_scene_depth_bytes,
+    )
 
 
 # ==============================================================================
-# 7. 階段 A 專用：遮罩可視化存圖與純二值／無重疊審計工具
+# 7. 遮罩可視化存圖、純二值與鎖定像素溯源獨立審計工具
 # ==============================================================================
 def generate_mask_diagnostic_artifacts(
     base_canvas_bytes: bytes,
     inpaint_noise_mask_bytes: bytes,
     composite_protection_mask_bytes: bytes,
     plan_data: Dict[str, Any],
+    lock_source_breakdown_pct: Optional[Dict[str, float]] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """
-    產出階段 A 隔離測試專用之可視化遮罩疊加圖 (debug_mask_overlay.png) 與量化審計報表 (debug_mask_stats.json)：
-    1. 核對 base / inpaint_mask / lock_mask 三張圖之像素尺寸是否 100% 一致。
-    2. 核對 inpaint_mask 黑白方向與純二值純淨度 (white_255_pct / black_0_pct / grey_1_to_254_pct)。
-    3. 核對各分區多邊形之間是否存在重疊像素 (overlap_pixels) 及每區實際落入重繪/鎖定遮罩之佔比。
-    4. 疊加半透明紅色 (重繪=255)、半透明綠色 (鎖定=0) 與黃色分區多邊形框線供肉眼核查。
+    產出可視化遮罩疊加圖 (debug_mask_overlay.png) 與量化審計報表 (debug_mask_stats.json)：
+    1. 核對 base / inpaint_mask / lock_mask 尺寸對齊與純二值純淨度 (grey_1_to_254_leak_pct == 0.0)。
+    2. 記錄 lock_source_breakdown_pct 並獨立交叉核驗 DEMOLISH 多邊形是否發生異常鎖定 (demolish_unexpected_pct)。
+    3. 疊加半透明紅色 (重繪=255)、半透明綠色 (鎖定=0) 與黃色分區多邊形框線供肉眼核查。
     """
     base_bgr = cv2.imdecode(
         np.frombuffer(base_canvas_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -1179,7 +1726,7 @@ def generate_mask_diagnostic_artifacts(
             "dimensions_aligned": False,
         }
 
-    height, width = base_bgr.shape[:2]
+    height, width = base_bgr.shape[:COORD_PAIR_LEN]
     total_px = float(height * width)
     dimensions_aligned = (
         inpaint_mask.shape == (height, width)
@@ -1196,14 +1743,16 @@ def generate_mask_diagnostic_artifacts(
     )
     keep_lock_px = int(np.sum(lock_mask >= CORE_MASK_BINARY_THRESHOLD))
 
-    white_pct = round((white_px / total_px) * PERCENTAGE_SCALE, 2)
-    black_pct = round((black_px / total_px) * PERCENTAGE_SCALE, 2)
-    grey_pct = round((grey_px / total_px) * PERCENTAGE_SCALE, 4)
-    keep_lock_pct = round((keep_lock_px / total_px) * PERCENTAGE_SCALE, 2)
+    white_pct = round((white_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_TWO)
+    black_pct = round((black_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_TWO)
+    grey_pct = round((grey_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_FOUR)
+    keep_lock_pct = round(
+        (keep_lock_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_TWO
+    )
 
-    # 計算分區覆蓋度與重疊像素審計
     contracts = plan_data.get("region_contracts", [])
     coverage_counter = np.zeros((height, width), dtype=np.int32)
+    demolish_union_mask = np.zeros((height, width), dtype=np.uint8)
     per_zone_stats: Dict[str, Dict[str, Any]] = {}
 
     overlay_tint = np.zeros_like(base_bgr)
@@ -1226,7 +1775,9 @@ def generate_mask_diagnostic_artifacts(
         z_mask = np.zeros((height, width), dtype=np.uint8)
         cv2.fillPoly(z_mask, [poly], int(MAX_PIXEL_VAL))
         z_area_px = int(np.count_nonzero(z_mask))
-        coverage_counter[z_mask > 0] += 1
+        coverage_counter[z_mask > 0] += UNIT_STEP
+        if change_op == "DEMOLISH":
+            demolish_union_mask = cv2.bitwise_or(demolish_union_mask, z_mask)
 
         if z_area_px > 0 and dimensions_aligned:
             z_rewrite_px = int(
@@ -1240,13 +1791,15 @@ def generate_mask_diagnostic_artifacts(
             per_zone_stats[z_name] = {
                 "change_operator": change_op,
                 "zone_area_pct": round(
-                    (z_area_px / total_px) * PERCENTAGE_SCALE, 2
+                    (z_area_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_TWO
                 ),
                 "in_rewrite_mask_255_pct": round(
-                    (z_rewrite_px / float(z_area_px)) * PERCENTAGE_SCALE, 2
+                    (z_rewrite_px / float(z_area_px)) * PERCENTAGE_SCALE,
+                    ROUND_DIGITS_TWO,
                 ),
                 "in_lock_mask_0_pct": round(
-                    (z_lock_px / float(z_area_px)) * PERCENTAGE_SCALE, 2
+                    (z_lock_px / float(z_area_px)) * PERCENTAGE_SCALE,
+                    ROUND_DIGITS_TWO,
                 ),
             }
 
@@ -1257,19 +1810,22 @@ def generate_mask_diagnostic_artifacts(
             color=OVERLAY_POLYGON_BGR,
             thickness=OVERLAY_LINE_THICKNESS,
         )
-        xs = poly[:, 0, 0]
-        ys = poly[:, 0, 1]
+        xs = poly[:, FIRST_INDEX, FIRST_INDEX]
+        ys = poly[:, FIRST_INDEX, SECOND_INDEX]
         cx = int(
             np.clip(
-                int(np.mean(xs)) - OVERLAY_TEXT_MARGIN_PX * 3,
+                int(np.mean(xs)) - OVERLAY_LABEL_CENTER_OFFSET_X,
                 OVERLAY_TEXT_MARGIN_PX,
-                max(OVERLAY_TEXT_MARGIN_PX, width - 220),
+                max(
+                    OVERLAY_TEXT_MARGIN_PX,
+                    width - OVERLAY_LABEL_RIGHT_RESERVE_PX,
+                ),
             )
         )
         cy = int(
             np.clip(
                 int(np.mean(ys)),
-                OVERLAY_TEXT_MARGIN_PX * 2,
+                OVERLAY_LABEL_MIN_Y_PX,
                 height - OVERLAY_TEXT_MARGIN_PX,
             )
         )
@@ -1298,15 +1854,56 @@ def generate_mask_diagnostic_artifacts(
             cv2.LINE_AA,
         )
 
-    overlap_px = int(np.sum(coverage_counter > 1))
+    breakdown = (
+        dict(lock_source_breakdown_pct)
+        if isinstance(lock_source_breakdown_pct, dict)
+        else {
+            "keep_sky_pct": 0.0,
+            "keep_terrain_ridgeline_pct": 0.0,
+            "retry_verified_candidate_pct": 0.0,
+            "demolish_unexpected_pct": 0.0,
+        }
+    )
+    if dimensions_aligned and np.any(demolish_union_mask > 0):
+        demolish_in_comp_lock = int(
+            np.sum(
+                (demolish_union_mask > 0)
+                & (lock_mask >= CORE_MASK_BINARY_THRESHOLD)
+            )
+        )
+        retry_locked_pct = float(
+            breakdown.get("retry_verified_candidate_pct", 0.0)
+        )
+        if retry_locked_pct == 0.0:
+            demolish_in_zero_mask = int(
+                np.sum(
+                    (demolish_union_mask > 0)
+                    & (inpaint_mask == BINARY_MASK_ZERO_LOCK)
+                )
+            )
+            indep_unexpected_px = max(
+                demolish_in_comp_lock, demolish_in_zero_mask
+            )
+        else:
+            indep_unexpected_px = demolish_in_comp_lock
+        indep_unexpected_pct = round(
+            (float(indep_unexpected_px) / total_px) * PERCENTAGE_SCALE,
+            ROUND_DIGITS_FOUR,
+        )
+        breakdown["demolish_unexpected_pct"] = max(
+            float(breakdown.get("demolish_unexpected_pct", 0.0)),
+            indep_unexpected_pct,
+        )
+
+    overlap_px = int(np.sum(coverage_counter > UNIT_STEP))
     uncovered_px = int(np.sum(coverage_counter == 0))
 
     stats_report: Dict[str, Any] = {
         "dimensions_aligned": dimensions_aligned,
         "canvas_size_wh": [width, height],
         "inpaint_mask_size_wh": [
-            int(inpaint_mask.shape[1]),
-            int(inpaint_mask.shape[0]),
+            int(inpaint_mask.shape[SECOND_INDEX]),
+            int(inpaint_mask.shape[FIRST_INDEX]),
         ],
         "mask_polarity_convention": "255(WHITE/RED)=REWRITE, 0(BLACK/GREEN)=LOCK_PROTECTED",
         "is_strict_binary": grey_px == 0,
@@ -1314,11 +1911,12 @@ def generate_mask_diagnostic_artifacts(
         "black_lock_0_pct": black_pct,
         "grey_1_to_254_leak_pct": grey_pct,
         "keep_original_lock_pct": keep_lock_pct,
+        "lock_source_breakdown_pct": breakdown,
         "polygon_overlap_pct": round(
-            (overlap_px / total_px) * PERCENTAGE_SCALE, 4
+            (overlap_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_FOUR
         ),
         "polygon_uncovered_pct": round(
-            (uncovered_px / total_px) * PERCENTAGE_SCALE, 4
+            (uncovered_px / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_FOUR
         ),
         "per_zone_mask_coverage": per_zone_stats,
     }
@@ -1328,7 +1926,7 @@ def generate_mask_diagnostic_artifacts(
 
 
 # ==============================================================================
-# 8. 確定性雙階段像素合成、非天空清晰度評分與逐分區反原圖複製物理量測
+# 8. 確定性雙階段像素合成、非天空清晰度評分與「天空開闊度 + 三側屋頂包絡」分離式 CV 審計
 # ==============================================================================
 def composite_locked_regions(
     original_bytes: bytes,
@@ -1350,7 +1948,10 @@ def composite_locked_regions(
 
     if orig_bgr is None or gen_bgr is None or lock_mask is None:
         return generated_bytes
-    if orig_bgr.shape != gen_bgr.shape or orig_bgr.shape[:2] != lock_mask.shape:
+    if (
+        orig_bgr.shape != gen_bgr.shape
+        or orig_bgr.shape[:COORD_PAIR_LEN] != lock_mask.shape
+    ):
         return generated_bytes
 
     working_bgr = gen_bgr.astype(np.float32)
@@ -1367,9 +1968,8 @@ def composite_locked_regions(
             base_bgr is not None
             and inpaint_mask is not None
             and base_bgr.shape == gen_bgr.shape
-            and inpaint_mask.shape == gen_bgr.shape[:2]
+            and inpaint_mask.shape == gen_bgr.shape[:COORD_PAIR_LEN]
         ):
-            # 在最終像素合成階段做窄邊羽化，使鎖定區與重繪區自然過渡，同時維持送入 ComfyUI 的遮罩純二值
             if np.any(inpaint_mask == BINARY_MASK_ZERO_LOCK):
                 seam_k = _ensure_odd_kernel(COMPOSITE_FEATHER_KERNEL)
                 soft_inpaint = cv2.GaussianBlur(
@@ -1423,11 +2023,11 @@ def composite_locked_regions(
 
 
 def compute_candidate_clarity_score(image_bytes: bytes) -> float:
-    """防輪迴黑名單 #9：僅對下半部建築與街道區域 (Y >= CLARITY_EVAL_Y_MIN_RATIO) 計算清晰度，不懲罰開闊藍天。"""
+    """僅對下半部建築與街道區域 (Y >= CLARITY_EVAL_Y_MIN_RATIO) 計算清晰度，不懲罰開闊藍天 (黑名單 #9)。"""
     bgr = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if bgr is None:
         return 0.0
-    height = bgr.shape[0]
+    height = bgr.shape[FIRST_INDEX]
     eval_y_start = int(height * CLARITY_EVAL_Y_MIN_RATIO)
     roi_bgr = bgr[eval_y_start:height, :]
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
@@ -1443,7 +2043,152 @@ def compute_candidate_clarity_score(image_bytes: bytes) -> float:
         CLARITY_MAX_HALF_SCORE,
         (laplacian_var / CLARITY_REF_LAPLACIAN_VAR) * CLARITY_MAX_HALF_SCORE,
     )
-    return round(contrast_score + sharpness_score, 2)
+    return round(contrast_score + sharpness_score, ROUND_DIGITS_TWO)
+
+
+def _build_sky_canvas_eval_mask(
+    contracts: List[Dict[str, Any]],
+    width: int,
+    height: int,
+    fallback_ceiling_y: int,
+    apply_roof_clearance: bool = True,
+) -> np.ndarray:
+    """
+    嚴格依據 SKY_CANVAS 多邊形建構天空檢查遮罩 (修復 P1-4)：
+    - RELEASE_UPPER_SKY 時下緣向上內縮 UPPER_SKY_ROOF_CLEARANCE_RATIO 避開合法低層屋頂線；
+    - KEEP_EXISTING_SKY 時嚴格限縮於 SKY_CANVAS 多邊形內部，不再把兩側摩天大樓納入誤算。
+    """
+    sky_eval_mask = np.zeros((height, width), dtype=np.uint8)
+    clearance_px = (
+        int(height * UPPER_SKY_ROOF_CLEARANCE_RATIO)
+        if apply_roof_clearance
+        else 0
+    )
+
+    for contract in contracts:
+        if (
+            isinstance(contract, dict)
+            and contract.get("topological_zone") == "SKY_CANVAS"
+        ):
+            poly = _contract_to_pixel_polygon(contract, width, height).copy()
+            if clearance_px > 0:
+                lower_pts = (
+                    poly[:, FIRST_INDEX, SECOND_INDEX]
+                    > TOP_BORDER_LOCK_TOLERANCE_PX
+                )
+                poly[lower_pts, FIRST_INDEX, SECOND_INDEX] = np.clip(
+                    poly[lower_pts, FIRST_INDEX, SECOND_INDEX] - clearance_px,
+                    MIN_CEILING_MARGIN_PX,
+                    height - UNIT_STEP,
+                )
+            cv2.fillPoly(sky_eval_mask, [poly], int(MAX_PIXEL_VAL))
+            break
+
+    if not np.any(sky_eval_mask > 0):
+        sky_eval_mask[0:fallback_ceiling_y, :] = int(MAX_PIXEL_VAL)
+
+    return sky_eval_mask
+
+
+def _evaluate_three_side_rooftop_envelope(
+    gen_raw_sky_mask: np.ndarray,
+    sky_eval_mask: np.ndarray,
+    geo_profile: Dict[str, Any],
+) -> Tuple[bool, List[str], Dict[str, float], Dict[str, float]]:
+    """
+    三側獨立屋頂線與建築高度包絡檢核 (堵死「天空佔比 60.7% 不等於單側 8 層樓合格」盲點)：
+    1. 以 11x11 形態學開運算濾除高空電線與天線雜訊，取得純實體建築體量遮罩 (solid_building_mask)。
+    2. 依共用 compute_corridor_x_bounds(vp_x) 切分 LEFT_FACADE / CENTRAL_BACKDROP / RIGHT_FACADE，
+       逐側量測最高實體屋頂高度與天空淨空區入侵率；任一側超標僅標記該違規側，絕不連坐 SKY_CANVAS (黑名單 #10)。
+    """
+    height, width = gen_raw_sky_mask.shape[:COORD_PAIR_LEN]
+    vp_x = float(
+        geo_profile.get("vanishing_point_x_ratio", DEFAULT_VANISHING_POINT_X)
+    )
+    xl_ratio, xr_ratio = compute_corridor_x_bounds(vp_x)
+    xl_px = max(UNIT_STEP, int(round(xl_ratio * width)))
+    xr_px = min(width - UNIT_STEP, int(round(xr_ratio * width)))
+
+    max_central_h = float(
+        geo_profile.get(
+            "max_architecture_height_ratio", DEFAULT_HISTORICAL_CEILING_RATIO
+        )
+    )
+    max_wing_h = float(
+        geo_profile.get(
+            "outer_wing_max_height_ratio",
+            round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, ROUND_DIGITS_FOUR),
+        )
+    )
+
+    non_sky_mask = (gen_raw_sky_mask == 0).astype(np.uint8) * int(MAX_PIXEL_VAL)
+    wire_k = _ensure_odd_kernel(ROOFTOP_WIRE_FILTER_KERNEL)
+    open_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (wire_k, wire_k)
+    )
+    solid_building_mask = cv2.morphologyEx(
+        non_sky_mask, cv2.MORPH_OPEN, open_kernel
+    )
+
+    side_specs = (
+        ("LEFT_FACADE", 0, xl_px, max_wing_h + HEIGHT_ENVELOPE_TOLERANCE),
+        (
+            "CENTRAL_BACKDROP",
+            xl_px,
+            xr_px,
+            max_central_h + HEIGHT_ENVELOPE_TOLERANCE,
+        ),
+        ("RIGHT_FACADE", xr_px, width, max_wing_h + HEIGHT_ENVELOPE_TOLERANCE),
+    )
+
+    breached_zones: List[str] = []
+    measured_heights: Dict[str, float] = {}
+    intrusion_ratios: Dict[str, float] = {}
+
+    for side_name, x1, x2, allowed_h_limit in side_specs:
+        band_w = max(UNIT_STEP, x2 - x1)
+        band_buildings = solid_building_mask[:, x1:x2] > 0
+        row_occupancy = np.sum(band_buildings, axis=SECOND_INDEX) / float(band_w)
+        occupied_rows = np.where(
+            row_occupancy >= ROOFTOP_ROW_OCCUPANCY_THRESHOLD
+        )[FIRST_INDEX]
+
+        if len(occupied_rows) > 0:
+            top_building_y = int(occupied_rows[FIRST_INDEX])
+            side_height_ratio = round(
+                RATIO_MAX - (float(top_building_y) / float(height)),
+                ROUND_DIGITS_FOUR,
+            )
+        else:
+            side_height_ratio = 0.0
+
+        band_sky_eval = sky_eval_mask[:, x1:x2] > 0
+        band_sky_px = int(np.count_nonzero(band_sky_eval))
+        intrusion_px = int(
+            np.count_nonzero(band_buildings & band_sky_eval)
+        )
+        side_intrusion_ratio = (
+            round(float(intrusion_px) / float(band_sky_px), ROUND_DIGITS_FOUR)
+            if band_sky_px > 0
+            else 0.0
+        )
+
+        measured_heights[side_name] = side_height_ratio
+        intrusion_ratios[side_name] = side_intrusion_ratio
+
+        if (
+            side_height_ratio > allowed_h_limit
+            and side_intrusion_ratio > MAX_SIDE_SKY_INTRUSION_RATIO
+        ):
+            breached_zones.append(side_name)
+
+    rooftop_envelope_pass = len(breached_zones) == 0
+    return (
+        rooftop_envelope_pass,
+        breached_zones,
+        measured_heights,
+        intrusion_ratios,
+    )
 
 
 def evaluate_geometric_compliance(
@@ -1452,9 +2197,11 @@ def evaluate_geometric_compliance(
     original_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """
-    v10.5 Stage 4 客觀物理量測與「非天空分區反原圖複製審計」：
-    1. 檢查 RELEASE_UPPER_SKY 模式下頂部天際區是否殘留高樓邊緣 (cv_sky_compliant)。
-    2. 逐個檢查所有非 KEEP 且非 SKY_CANVAS 之實體分區相對於現代原圖的真實像素差異。
+    Stage 4 客觀物理量測與「天空開闊度 vs 三側屋頂高度包絡」分離式審計：
+    1. cv_sky_openness_pass：嚴格只量測 SKY_CANVAS 多邊形內部之天空像素佔比與邊緣密度，不代表樓高合格。
+    2. cv_rooftop_envelope_pass：在低層削頂模式下逐側檢查 LEFT / CENTRAL / RIGHT 屋頂高度與天空入侵率，
+       違規僅標記實際超標之立面分區，絕不連坐 SKY_CANVAS。
+    3. 逐個檢查所有非 KEEP 且非 SKY_CANVAS 實體分區相對於現代原圖之真實像素變化。
     """
     gen_bgr = cv2.imdecode(
         np.frombuffer(generated_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -1463,6 +2210,14 @@ def evaluate_geometric_compliance(
         return {
             "cv_overall_compliant": True,
             "cv_sky_compliant": True,
+            "cv_sky_openness_pass": True,
+            "cv_upper_edge_residual_pass": True,
+            "cv_rooftop_envelope_pass": True,
+            "cv_envelope_breached_zones": [],
+            "cv_measured_building_height_by_side": {},
+            "cv_intrusion_ratio_by_side": {},
+            "upper_sky_eval_area_pct": 0.0,
+            "upper_sky_pixel_ratio": 0.0,
             "haze_washout_detected": False,
             "unrewritten_central_void_detected": False,
             "under_restyled_zones": [],
@@ -1472,11 +2227,18 @@ def evaluate_geometric_compliance(
             "failed_topological_zones": [],
         }
 
-    height, width = gen_bgr.shape[:2]
+    height, width = gen_bgr.shape[:COORD_PAIR_LEN]
+    total_px = float(height * width)
     policy_matrix = plan_data.get("policy_matrix", {})
     geo_profile = plan_data.get("geography_profile", {})
     contracts = plan_data.get("region_contracts", [])
     backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
+    vertical_policy = policy_matrix.get("vertical_mass_policy", "")
+
+    enforce_low_rise_check = (
+        backdrop_policy == "RELEASE_UPPER_SKY"
+        or vertical_policy == "TRUNCATE_TO_LOW_RISE"
+    )
 
     max_arch_ratio = float(
         geo_profile.get(
@@ -1493,29 +2255,59 @@ def evaluate_geometric_compliance(
     )
 
     gray = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2GRAY)
-    upper_edges = cv2.Canny(
-        gray[0:ceiling_y, :], CANNY_LOW_THRESHOLD, CANNY_HIGH_THRESHOLD
-    )
-    overall_edge_density = float(np.count_nonzero(upper_edges)) / float(
-        max(1, upper_edges.size)
-    )
+    full_edges = cv2.Canny(gray, CANNY_LOW_THRESHOLD, CANNY_HIGH_THRESHOLD)
+    gen_raw_sky_mask = _compute_raw_sky_pixel_mask(gen_bgr)
 
     failed_zones: List[str] = []
     under_restyled_zones: List[str] = []
     zone_rewrite_diffs: Dict[str, float] = {}
 
-    cv_sky_compliant = True
-    if backdrop_policy == "RELEASE_UPPER_SKY":
-        c_x1 = int(width * PERSPECTIVE_INNER_CORRIDOR_X_LEFT)
-        c_x2 = int(width * PERSPECTIVE_INNER_CORRIDOR_X_RIGHT)
-        center_sky_edges = upper_edges[:, c_x1:c_x2]
-        center_density = float(np.count_nonzero(center_sky_edges)) / float(
-            max(1, center_sky_edges.size)
-        )
-        if center_density > UPPER_SKY_EDGE_DENSITY_MAX:
-            cv_sky_compliant = False
+    sky_eval_mask = _build_sky_canvas_eval_mask(
+        contracts=contracts,
+        width=width,
+        height=height,
+        fallback_ceiling_y=ceiling_y,
+        apply_roof_clearance=enforce_low_rise_check,
+    )
+    eval_px = int(np.count_nonzero(sky_eval_mask))
+    edge_px = int(np.count_nonzero((full_edges > 0) & (sky_eval_mask > 0)))
+    sky_px = int(
+        np.count_nonzero((gen_raw_sky_mask > 0) & (sky_eval_mask > 0))
+    )
+    overall_edge_density = float(edge_px) / float(max(UNIT_STEP, eval_px))
+    upper_sky_pixel_ratio = float(sky_px) / float(max(UNIT_STEP, eval_px))
+    upper_sky_eval_area_pct = round(
+        (float(eval_px) / total_px) * PERCENTAGE_SCALE, ROUND_DIGITS_TWO
+    )
+
+    cv_sky_openness_pass = True
+    cv_rooftop_envelope_pass = True
+    cv_envelope_breached_zones: List[str] = []
+    cv_measured_height_by_side: Dict[str, float] = {}
+    cv_intrusion_ratio_by_side: Dict[str, float] = {}
+
+    if enforce_low_rise_check:
+        if (
+            overall_edge_density > UPPER_SKY_EDGE_DENSITY_MAX
+            or upper_sky_pixel_ratio < MIN_CV_UPPER_SKY_PIXEL_RATIO
+        ):
+            cv_sky_openness_pass = False
             if "SKY_CANVAS" not in failed_zones:
                 failed_zones.append("SKY_CANVAS")
+
+        (
+            cv_rooftop_envelope_pass,
+            cv_envelope_breached_zones,
+            cv_measured_height_by_side,
+            cv_intrusion_ratio_by_side,
+        ) = _evaluate_three_side_rooftop_envelope(
+            gen_raw_sky_mask=gen_raw_sky_mask,
+            sky_eval_mask=sky_eval_mask,
+            geo_profile=geo_profile,
+        )
+        for breach_z in cv_envelope_breached_zones:
+            if breach_z not in failed_zones:
+                failed_zones.append(breach_z)
 
     lower_half_std = float(np.std(gray[contrast_y_start:height, :]))
     haze_washout_detected = lower_half_std < MIN_ACCEPTABLE_CONTRAST_STD
@@ -1544,7 +2336,9 @@ def evaluate_geometric_compliance(
                 z_mask = np.zeros((height, width), dtype=np.uint8)
                 cv2.fillPoly(z_mask, [poly], int(MAX_PIXEL_VAL))
                 if np.any(z_mask > 0):
-                    z_diff_val = round(float(np.mean(full_diff[z_mask > 0])), 2)
+                    z_diff_val = round(
+                        float(np.mean(full_diff[z_mask > 0])), ROUND_DIGITS_TWO
+                    )
                     zone_rewrite_diffs[z_name] = z_diff_val
                     if (
                         z_name != "SKY_CANVAS"
@@ -1573,20 +2367,22 @@ def evaluate_geometric_compliance(
             if corr_matrix.shape == (
                 CORR_MATRIX_DIM,
                 CORR_MATRIX_DIM,
-            ) and not np.isnan(corr_matrix[0, 1]):
-                luma_corr = max(0.0, float(corr_matrix[0, 1]))
+            ) and not np.isnan(corr_matrix[FIRST_INDEX, SECOND_INDEX]):
+                luma_corr = max(
+                    0.0, float(corr_matrix[FIRST_INDEX, SECOND_INDEX])
+                )
 
             orig_gx = cv2.Sobel(
-                lower_orig, cv2.CV_32F, 1, 0, ksize=SOBEL_KERNEL_SIZE
+                lower_orig, cv2.CV_32F, UNIT_STEP, 0, ksize=SOBEL_KERNEL_SIZE
             )
             orig_gy = cv2.Sobel(
-                lower_orig, cv2.CV_32F, 0, 1, ksize=SOBEL_KERNEL_SIZE
+                lower_orig, cv2.CV_32F, 0, UNIT_STEP, ksize=SOBEL_KERNEL_SIZE
             )
             gen_gx = cv2.Sobel(
-                lower_gen, cv2.CV_32F, 1, 0, ksize=SOBEL_KERNEL_SIZE
+                lower_gen, cv2.CV_32F, UNIT_STEP, 0, ksize=SOBEL_KERNEL_SIZE
             )
             gen_gy = cv2.Sobel(
-                lower_gen, cv2.CV_32F, 0, 1, ksize=SOBEL_KERNEL_SIZE
+                lower_gen, cv2.CV_32F, 0, UNIT_STEP, ksize=SOBEL_KERNEL_SIZE
             )
 
             orig_mag = np.hypot(orig_gx, orig_gy).flatten()
@@ -1599,23 +2395,34 @@ def evaluate_geometric_compliance(
             corridor_structure_retention = round(
                 (CORRIDOR_LUMA_WEIGHT * luma_corr)
                 + (CORRIDOR_GRADIENT_WEIGHT * grad_sim),
-                4,
+                ROUND_DIGITS_FOUR,
             )
 
     cv_overall_compliant = (
-        cv_sky_compliant
+        cv_sky_openness_pass
+        and cv_rooftop_envelope_pass
         and not haze_washout_detected
         and not unrewritten_central_void_detected
     )
 
     return {
         "cv_overall_compliant": cv_overall_compliant,
-        "cv_sky_compliant": cv_sky_compliant,
+        "cv_sky_compliant": cv_sky_openness_pass,
+        "cv_sky_openness_pass": cv_sky_openness_pass,
+        "cv_upper_edge_residual_pass": cv_sky_openness_pass,
+        "cv_rooftop_envelope_pass": cv_rooftop_envelope_pass,
+        "cv_envelope_breached_zones": cv_envelope_breached_zones,
+        "cv_measured_building_height_by_side": cv_measured_height_by_side,
+        "cv_intrusion_ratio_by_side": cv_intrusion_ratio_by_side,
+        "upper_sky_eval_area_pct": upper_sky_eval_area_pct,
+        "upper_sky_pixel_ratio": round(
+            upper_sky_pixel_ratio, ROUND_DIGITS_FOUR
+        ),
         "haze_washout_detected": haze_washout_detected,
         "unrewritten_central_void_detected": unrewritten_central_void_detected,
         "under_restyled_zones": under_restyled_zones,
         "zone_rewrite_diffs": zone_rewrite_diffs,
-        "upper_edge_density": round(overall_edge_density, 4),
+        "upper_edge_density": round(overall_edge_density, ROUND_DIGITS_FOUR),
         "corridor_structure_retention": corridor_structure_retention,
         "failed_topological_zones": failed_zones,
     }
@@ -1662,7 +2469,7 @@ def prepare_tier2_assets(
 ) -> Tuple[bytes, bytes]:
     nparr = np.frombuffer(image_bytes, np.uint8)
     original_img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    height, width = original_img_bgr.shape[:2]
+    height, width = original_img_bgr.shape[:COORD_PAIR_LEN]
 
     temp_total_mask = np.zeros((height, width), dtype=np.uint8)
     for bbox in protected_bboxes:
@@ -1726,7 +2533,7 @@ def calculate_rewrite_diff(
             return 0.0, 0.0, 0.0
         if (
             base_img.shape != gen_img.shape
-            or base_img.shape[:2] != mask_img.shape
+            or base_img.shape[:COORD_PAIR_LEN] != mask_img.shape
         ):
             return 0.0, 0.0, 0.0
 

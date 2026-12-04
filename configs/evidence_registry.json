@@ -1,5 +1,5 @@
 {
-  "version": "v10.4_phase1_ipadapter_all_terrain",
+  "version": "v10.5.6_phase1_structured_entities",
   "evidence_cards": [
     {
       "evidence_ref_id": "EVID_HK_CWB_1960S_01",
@@ -44,8 +44,10 @@
         "STREET_CORRIDOR": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1960s Kodachrome daylight street photograph, warm sunlit ochre and beige concrete facades, vibrant vermilion-red, gold, and cobalt-blue vertical calligraphy shop signs, olive-green and cream double-decker tram, red and cream buses",
-      "verified_architectural_features": "low-rise 5-story 1960s British Colonial Hong Kong reinforced concrete cantilevered Tong Lau buildings with open balconies, horizontal window rows, ground-floor shopfront awnings, and projecting vertical Chinese signs",
-      "verified_street_features": "wide sunlit asphalt avenue with embedded steel tram tracks, 1960s olive-green wooden-body double-decker Hongkong Tramways tram, vintage red-and-cream CMB double-decker bus, classic black British Morris Oxford sedans, and Hong Kong pedestrians in authentic 1960s short-sleeve collared shirts, trousers, cheongsam, and summer dresses"
+      "verified_architectural_features": "5-story 1960s Hong Kong concrete Tong Lau buildings with balconies, ground-floor shopfront awnings, vertical Chinese signs",
+      "verified_vehicle_features": "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans",
+      "verified_pedestrian_features": "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam",
+      "verified_street_features": "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
     },
     {
       "evidence_ref_id": "EVID_NYC_TSQ_1970S_01",
@@ -87,8 +89,10 @@
         "STREET_CORRIDOR": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1972 Kodachrome archival street photograph, natural daylight illumination, warm ruby-red, amber-gold, and classic painted theatre marquees, brownstone and buff brick masonry facades, bright chrome-bumper yellow taxicabs",
-      "verified_architectural_features": "1970s New York Times Square masonry commercial buildings covered with large vintage hand-painted movie billboards, exposed steel-frame SONY and Coca-Cola signs on central wedge tower, and classic broadway theatre marquees",
-      "verified_street_features": "wide asphalt Broadway intersection in natural daylight, boxy 1970s American chrome-bumper yellow Checker Marathon taxicabs, vintage 1970s steel-body American sedans, and New York pedestrians in authentic 1970s flared trousers, trench coats, vintage jackets, and retro attire"
+      "verified_architectural_features": "1970s Times Square masonry buildings with hand-painted movie billboards, SONY and Coca-Cola wedge signs, theatre marquees",
+      "verified_vehicle_features": "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans",
+      "verified_pedestrian_features": "bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats",
+      "verified_street_features": "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans, bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats"
     },
     {
       "evidence_ref_id": "EVID_NYC_CENTRAL_PARK_1970S_01",
@@ -111,8 +115,8 @@
       "grounding_mode": "DIRECT_ARCHIVAL_EVIDENCE",
       "max_historical_stories": 55,
       "height_to_street_width_ratio": 0.85,
-      "ipadapter_weight": 0.56,
-      "ipadapter_end_at": 0.8,
+      "ipadapter_weight": 0.58,
+      "ipadapter_end_at": 0.82,
       "required_policy_matrix": {
         "perspective_policy": "ALIGN_LANDMARK_VIEWPOINT",
         "vertical_mass_policy": "KEEP_CANYON_MASS",
@@ -131,8 +135,10 @@
         "STREET_CORRIDOR": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1970s Kodachrome daylight photograph, lush olive and emerald park foliage, warm limestone, buff brick, and bronze-tinted 1970s Manhattan skyscrapers under natural daylight",
-      "verified_architectural_features": "1970s Manhattan skyline bordering Central Park featuring classic limestone Art Deco and mid-century International Style skyscrapers (Plaza Hotel, General Motors Building, Essex House style) without modern 2020s glass supertall needle towers",
-      "verified_street_features": "1970s Central Park pathways and park drives with vintage cast-iron lampposts, wood-slat park benches, and New Yorkers strolling in authentic 1970s casual clothing, bell-bottom jeans, and vintage knitwear"
+      "verified_architectural_features": "1970s Manhattan limestone Art Deco and mid-century skyscrapers bordering Central Park without modern glass supertalls",
+      "verified_vehicle_features": "Central Park pathways and drives with cast-iron lampposts, wood-slat benches, and vintage 1970s sedans",
+      "verified_pedestrian_features": "New Yorkers strolling in 1970s bell-bottom jeans, knitwear, and casual retro attire",
+      "verified_street_features": "Central Park pathways and drives with cast-iron lampposts, wood-slat benches, and vintage 1970s sedans, New Yorkers strolling in 1970s bell-bottom jeans, knitwear, and casual retro attire"
     },
     {
       "evidence_ref_id": "EVID_HK_WATERFRONT_RECLAMATION_01",
@@ -177,12 +183,13 @@
         "WATER_AND_DOCKYARD": "GEOMORPHIC_CHANGE",
         "CENTRAL_BACKDROP": "GEOMORPHIC_CHANGE",
         "LEFT_FACADE": "REPLACE",
-        "RIGHT_FACADE": "REPLACE",
-        "STREET_CORRIDOR": "GEOMORPHIC_CHANGE"
+        "RIGHT_FACADE": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1960s Kodachrome archival daylight photograph, weathered terracotta red-brick industrial workshops, oxide-red and slate-grey steel portal cranes, warm granite stone seawalls, deep greenish-blue Victoria Harbour water",
-      "verified_architectural_features": "1960s Taikoo Dockyard coastal industrial complex, red-brick machine shops, sloping concrete slipways, steel hammerhead cranes, and stone quay walls against green mountain foothills",
-      "verified_street_features": "open greenish-blue harbour water, dry dock basins, moored steel cargo steamships with red-and-black hulls, tugboats, and dockyard workers in 1960s industrial workwear along the masonry seawall"
+      "verified_architectural_features": "1960s Taikoo Dockyard red-brick workshops, sloping concrete slipways, steel hammerhead cranes, stone quay walls",
+      "verified_vehicle_features": "open greenish-blue Victoria Harbour water, dry dock basins, moored red-black cargo steamships and tugboats",
+      "verified_pedestrian_features": "dockyard workers in 1960s industrial workwear along the granite masonry seawall",
+      "verified_street_features": "open greenish-blue Victoria Harbour water, dry dock basins, moored red-black cargo steamships and tugboats, dockyard workers in 1960s industrial workwear along the granite masonry seawall"
     }
   ]
 }

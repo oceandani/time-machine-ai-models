@@ -15,11 +15,16 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from core.logging import logger
+from services.inference_service import (
+    DEFAULT_IPADAPTER_END_AT,
+    DEFAULT_IPADAPTER_WEIGHT,
+    PIPELINE_VERSION_TAG,
+)
 
 load_dotenv()
 
 # ==============================================================================
-# 1. 系統常數、絕對路徑解析與 main.py 啟動自檢相容全域變數 (零硬數值散落)
+# 1. 系統常數、單一來源版本標籤與 main.py 啟動自檢相容全域變數 (零硬數值散落)
 # ==============================================================================
 VLM_TEMPERATURE = 0.1
 VLM_PLANNER_TEMPERATURE = 0.1
@@ -27,23 +32,33 @@ VLM_AUDITOR_TEMPERATURE = 0.05
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(BASE_DIR, "configs")
-EVIDENCE_REGISTRY_VERSION = "v10.5_phase1_disjoint_isolated"
+EVIDENCE_REGISTRY_VERSION = f"{PIPELINE_VERSION_TAG}_phase1_structured_entities"
+COT_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_cot_geometric"
+PLAN_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_scene_change_graph"
+QA_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_tri_modal_auditor"
+
 DEFAULT_EVIDENCE_SAMPLE_DIR = "/Users/danielee/Downloads/era project test sample"
 EVIDENCE_REGISTRY_JSON_PATH = os.path.join(
     CONFIG_DIR, "evidence_registry.json"
 )
 SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+WEBP_HEADER_START_IDX = 8
+WEBP_HEADER_END_IDX = 12
 
 HISTORICAL_FILENAME_MARKERS = (
+    "1940",
     "1950",
     "1960",
     "1970",
     "1972",
     "1980",
+    "1990",
+    "四十年代",
     "五十年代",
     "六十年代",
     "七十年代",
     "八十年代",
+    "九十年代",
     "old",
     "hist",
     "ref",
@@ -66,12 +81,43 @@ MODERN_FILENAME_EXCLUSIONS = (
     "現在",
     "今日",
 )
+
+# 年代精準檢索與評分常數
+CENTURY_1900_BASE = 1900
+DECADE_SPAN_YEARS = 10
+PROXY_LOCATION_PREFIX_LEN = 8
+PROXY_YEAR_PREFIX_LEN = 4
+PLAN_ID_HEX_LEN = 8
+AUDIT_ID_HEX_LEN = 6
+DECADE_TEXT_ALIASES: Dict[int, Tuple[str, ...]] = {
+    1940: ("1940", "40s", "四十年代", "40年代"),
+    1950: ("1950", "50s", "五十年代", "50年代"),
+    1960: ("1960", "60s", "六十年代", "60年代"),
+    1970: ("1970", "70s", "七十年代", "70年代"),
+    1980: ("1980", "80s", "八十年代", "80年代"),
+    1990: ("1990", "90s", "九十年代", "90年代"),
+}
+YEAR_FOUR_DIGIT_PATTERN = r"(?:18|19|20)\d{2}"
+DECADE_TWO_DIGIT_PATTERN = r"\b([4-9])0s\b"
+CARD_SCORE_LOCATION_MATCH = 100
+CARD_SCORE_ERA_MATCH = 50
+REF_SCORE_LOCATION_MATCH = 50
+REF_SCORE_DECADE_MATCH = 100
+REF_SCORE_EXACT_YEAR_BONUS = 20
+REF_SCORE_FULL_COLOR_BONUS = 10
+
+HSV_SATURATION_CHANNEL_INDEX = 1
 MONOCHROME_SATURATION_THRESHOLD = 18.0
 DAYLIGHT_LUMINANCE_THRESHOLD = 92.0
 DEFAULT_NEUTRAL_LUMA = 128.0
+LUMA_ROUND_DIGITS = 1
+SCORE_ROUND_DIGITS = 2
+RATIO_ROUND_DIGITS = 4
 
-DEFAULT_PRIMARY_ENV_MODEL = "gemini-flash-lite-latest"
+DEFAULT_PRIMARY_ENV_MODEL = "gemini-flash-latest"
 FALLBACK_GEMINI_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest")
+MODEL_PRIORITY_PRIMARY = 0
+MODEL_PRIORITY_LITE = 1
 
 ACTIVE_MODEL: Optional[str] = None
 CANDIDATE_MODELS_QUEUE: List[str] = []
@@ -83,42 +129,55 @@ DEAD_MODELS_BLACKLIST: Set[str] = {
 
 RATIO_MIN = 0.0
 RATIO_MAX = 1.0
+MIDPOINT_FACTOR = 0.5
+CORRIDOR_FULL_SPAN_FACTOR = 2.0
 MIN_RATIO_SPAN = 0.04
 LEGACY_COORD_SCALE = 1000
 MIN_POLICY_MATRIX_KEYS = 4
+MIN_BBOX_COORDS = 4
+FIRST_ITEM_INDEX = 0
+SECOND_ITEM_INDEX = 1
+LAST_ITEM_INDEX = -1
+ZERO_COUNT = 0
 
+# 放寬 VP_Y_MAX_CLAMP 至 0.85 貼合香港／紐約仰拍廣角街景真實消失點 (修復 P1-1 / P2-1)
 VP_X_MIN_CLAMP = 0.28
 VP_X_MAX_CLAMP = 0.72
 VP_Y_MIN_CLAMP = 0.35
-VP_Y_MAX_CLAMP = 0.68
+VP_Y_MAX_CLAMP = 0.85
 
 ARCH_HEIGHT_MIN_CLAMP = 0.35
 ARCH_HEIGHT_MAX_CLAMP = 0.90
 LOW_RISE_MAX_HEIGHT_CAP = 0.44
 DEFAULT_LOW_RISE_MAX_STORIES = 7
 MAX_LOW_RISE_STORIES = DEFAULT_LOW_RISE_MAX_STORIES
+CWB_HISTORICAL_MAX_STORIES = 6
+WATERFRONT_HISTORICAL_MAX_STORIES = 6
 DEFAULT_CANYON_MAX_STORIES = 45
+CENTRAL_PARK_MAX_STORIES = 55
 DEFAULT_ESTIMATED_STORIES = 5
 DEFAULT_FALLBACK_HEIGHT_RATIO = 0.50
+CWB_HEIGHT_TO_STREET_RATIO = 0.44
+CANYON_HEIGHT_TO_STREET_RATIO = 0.85
+WATERFRONT_HEIGHT_TO_STREET_RATIO = 0.42
 DEFAULT_TALLEST_BUILDING_BBOX = (0.0, 0.5, 1.0, 0.9)
 
-# 與 inference_service.py 及 global_rebuild_workflow_api.json 100% 同步之 IPAdapter 常數
-DEFAULT_IPADAPTER_WEIGHT = 0.58
-DEFAULT_IPADAPTER_END_AT = 0.82
-
-# 單點透視無重疊包絡常數 (跨模組共用)
+# 單點透視動態對稱走廊與動態路緣線常數 (由 compute_corridor_x_bounds / compute_road_top_y_ratio 跨模組共用)
 PERSPECTIVE_OUTER_ROOF_Y_RATIO = 0.42
 PERSPECTIVE_INNER_CORRIDOR_X_LEFT = 0.34
 PERSPECTIVE_INNER_CORRIDOR_X_RIGHT = 0.66
 CORRIDOR_HALF_SPAN_X = 0.14
-MIN_CORRIDOR_X_LEFT_BOUND = 0.22
-MAX_CORRIDOR_X_LEFT_BOUND = 0.42
-MIN_CORRIDOR_X_RIGHT_BOUND = 0.58
-MAX_CORRIDOR_X_RIGHT_BOUND = 0.78
+MIN_CORRIDOR_X_LEFT_BOUND = 0.20
+MAX_CORRIDOR_X_LEFT_BOUND = 0.52
+MAX_CORRIDOR_X_RIGHT_BOUND = 0.80
 
 MIN_SKY_CUTOFF_Y_RATIO = 0.56
 PERSPECTIVE_SKY_AREA_DISCOUNT = 0.40
 DEFAULT_ROAD_TOP_Y_RATIO = 0.72
+ROAD_TOP_Y_MIN_CLAMP = 0.70
+ROAD_TOP_Y_MAX_CLAMP = 0.76
+VP_TO_ROAD_Y_OFFSET = 0.06
+MIN_FACADE_VERTICAL_SPAN = 0.14
 
 # 都會峽谷與公園摩天樓模式 (KEEP_CANYON_MASS) 無重疊互補幾何常數
 CANYON_SKY_SIDE_Y_BOTTOM = 0.42
@@ -134,7 +193,7 @@ WATERFRONT_WATER_Y_TOP = 0.52
 WATERFRONT_SHORE_X_SPAN = 0.30
 
 DEFAULT_VANISHING_POINT_X = 0.48
-DEFAULT_VANISHING_POINT_Y = 0.56
+DEFAULT_VANISHING_POINT_Y = 0.64
 DEFAULT_HISTORICAL_CEILING_RATIO = 0.44
 MIN_SKY_VISIBILITY_RATIO = 0.16
 MAX_REQUIRED_SKY_VISIBILITY_CAP = 0.28
@@ -155,6 +214,7 @@ LAYER_INDEX_MICRO_ENTITIES = 3
 
 MAX_DYNAMIC_DISCOVERED_MODELS = 5
 
+# 修復 P0-4：移出真實光學底片顆粒詞，僅繼續清除霧化、灰階、褪色與模糊退化詞
 NEGATED_HAZE_PATTERNS = (
     r"\b(?:no|without|free of|zero)\s+(?:atmospheric\s+)?(?:haze|fog|mist|smog|blur)\b",
 )
@@ -164,11 +224,6 @@ FORBIDDEN_DEGRADING_PATTERNS = (
     r"\bslight atmospheric haze\b",
     r"\bwarm cinematic 1970s color grading\b",
     r"\bwarm color grading\b",
-    r"\bvibrant analog film grain\b",
-    r"\banalog film grain\b",
-    r"\b1960s photographic grain\b",
-    r"\bphotographic grain\b",
-    r"\bfilm grain\b",
     r"\bmonochrome\b",
     r"\bblack and white\b",
     r"\bgreyscale\b",
@@ -224,7 +279,9 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
             for m in active_client.models.list():
                 raw_name = getattr(m, "name", "") or ""
                 short_name = (
-                    raw_name.split("/")[-1] if "/" in raw_name else raw_name
+                    raw_name.split("/")[LAST_ITEM_INDEX]
+                    if "/" in raw_name
+                    else raw_name
                 )
                 actions = getattr(m, "supported_actions", None) or []
                 if (
@@ -257,7 +314,7 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
 
 
 # ==============================================================================
-# 2. v10.5 全地貌四算子、目標基底與三模態枚舉定義
+# 2. 全地貌四算子、目標基底與標準分區單一數據源常數
 # ==============================================================================
 class SceneChangeOperator(str, Enum):
     KEEP = "KEEP"
@@ -349,8 +406,90 @@ class MediaStyleClassification(str, Enum):
     PAINTING_OR_POSTER = "PAINTING_OR_POSTER"
 
 
+CANONICAL_ZONE_SEMANTIC_CLASS: Dict[str, str] = {
+    TopologicalZoneType.SKY_CANVAS.value: "sky",
+    TopologicalZoneType.LOCKED_RIDGELINE.value: "mountain_ridgeline",
+    TopologicalZoneType.LEFT_FACADE.value: "left_building_facade",
+    TopologicalZoneType.RIGHT_FACADE.value: "right_building_facade",
+    TopologicalZoneType.CENTRAL_BACKDROP.value: "central_corridor_backdrop",
+    TopologicalZoneType.STREET_CORRIDOR.value: "street_corridor_and_entities",
+    TopologicalZoneType.WATER_AND_DOCKYARD.value: "harbour_water_and_dockyard",
+}
+
+CANONICAL_ZONE_LAYER_INDEX: Dict[str, int] = {
+    TopologicalZoneType.SKY_CANVAS.value: LAYER_INDEX_MACRO_BACKDROP,
+    TopologicalZoneType.LOCKED_RIDGELINE.value: LAYER_INDEX_MACRO_BACKDROP,
+    TopologicalZoneType.LEFT_FACADE.value: LAYER_INDEX_MESO_STRUCTURE,
+    TopologicalZoneType.RIGHT_FACADE.value: LAYER_INDEX_MESO_STRUCTURE,
+    TopologicalZoneType.CENTRAL_BACKDROP.value: LAYER_INDEX_MESO_STRUCTURE,
+    TopologicalZoneType.STREET_CORRIDOR.value: LAYER_INDEX_MICRO_ENTITIES,
+    TopologicalZoneType.WATER_AND_DOCKYARD.value: LAYER_INDEX_MICRO_ENTITIES,
+}
+
+DEFAULT_ZONE_NEGATIVE_PROMPTS: Dict[str, str] = {
+    TopologicalZoneType.SKY_CANVAS.value: "dark sky, night, dusk, modern skyscrapers blocking sky, heavy smog, artificial blue block",
+    TopologicalZoneType.LOCKED_RIDGELINE.value: "modern buildings on ridgeline, dark night sky, artificial overlay",
+    TopologicalZoneType.LEFT_FACADE.value: "modern glass skyscrapers, LED video screens, flat blank barrier wall, contemporary signage, monochrome, night scene",
+    TopologicalZoneType.RIGHT_FACADE.value: "modern glass skyscrapers, LED video screens, flat blank barrier wall, contemporary signage, monochrome, night scene",
+    TopologicalZoneType.CENTRAL_BACKDROP.value: "modern high-rise curtain wall towers, LED screens, underpass tunnel, flat blind wall blocking corridor, night scene",
+    TopologicalZoneType.STREET_CORRIDOR.value: "modern 2020s cars, Ford Crown Victoria, modern LED bus, oversized blurry foreground car hood, empty deserted road, modern hoodies and backpacks, smartphones, night headlights",
+    TopologicalZoneType.WATER_AND_DOCKYARD.value: "modern reclaimed land skyscrapers, modern highways, glass convention center, night scene",
+}
+
+DEFAULT_STREET_FIVE_ZONES: Tuple[str, ...] = (
+    TopologicalZoneType.SKY_CANVAS.value,
+    TopologicalZoneType.LEFT_FACADE.value,
+    TopologicalZoneType.CENTRAL_BACKDROP.value,
+    TopologicalZoneType.RIGHT_FACADE.value,
+    TopologicalZoneType.STREET_CORRIDOR.value,
+)
+
+
+def compute_corridor_x_bounds(vp_x: float) -> Tuple[float, float]:
+    """
+    跨模組單一真實數據源：
+    以實測消失點 vp_x 為中心對稱展開走廊左右邊界 (xl, xr)，
+    確保 CENTRAL_BACKDROP 寬度穩定且左右立面均衡，供 Stage 1、Stage 2 與 Stage 4 共用。
+    """
+    clamped_vp_x = max(VP_X_MIN_CLAMP, min(VP_X_MAX_CLAMP, float(vp_x)))
+    xl = round(
+        max(
+            MIN_CORRIDOR_X_LEFT_BOUND,
+            min(
+                MAX_CORRIDOR_X_LEFT_BOUND,
+                clamped_vp_x - CORRIDOR_HALF_SPAN_X,
+            ),
+        ),
+        RATIO_ROUND_DIGITS,
+    )
+    min_xr = xl + (CORRIDOR_FULL_SPAN_FACTOR * CORRIDOR_HALF_SPAN_X)
+    xr = round(
+        min(
+            MAX_CORRIDOR_X_RIGHT_BOUND,
+            max(min_xr, clamped_vp_x + CORRIDOR_HALF_SPAN_X),
+        ),
+        RATIO_ROUND_DIGITS,
+    )
+    return xl, xr
+
+
+def compute_road_top_y_ratio(vp_y: float, sky_cutoff_y: float) -> float:
+    """
+    跨模組單一真實數據源 (修復 P1-1)：
+    依實測消失點 vp_y 與天際包絡線 sky_cutoff_y 動態對齊路面頂緣 Y 座標，
+    消除固定 0.68 / 0.72 硬截斷造成的立面與路面割裂。
+    """
+    clamped_vp_y = max(VP_Y_MIN_CLAMP, min(VP_Y_MAX_CLAMP, float(vp_y)))
+    candidate_y = clamped_vp_y + VP_TO_ROAD_Y_OFFSET
+    min_allowed_y = max(
+        ROAD_TOP_Y_MIN_CLAMP, float(sky_cutoff_y) + MIN_FACADE_VERTICAL_SPAN
+    )
+    effective_y = max(min_allowed_y, min(ROAD_TOP_Y_MAX_CLAMP, candidate_y))
+    return round(effective_y, RATIO_ROUND_DIGITS)
+
+
 # ==============================================================================
-# 3. Phase 1 全地貌史實證據卡 (矮樓街區、都會峽谷、公園摩天樓、填海水域)
+# 3. Phase 1 全地貌結構化三實體史實證據卡 (統一 architectural / vehicle / pedestrian 正交槽)
 # ==============================================================================
 DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
     {
@@ -367,8 +506,8 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
         "era_keywords": ["1950", "1960", "60s", "五十年代", "六十年代"],
         "archive_source_title": "HK Public Records Office & Gwulo 1960s Causeway Bay Hennessy Road / Yee Wo Street Color Archival Collection",
         "grounding_mode": "DIRECT_ARCHIVAL_EVIDENCE",
-        "max_historical_stories": 6,
-        "height_to_street_width_ratio": 0.44,
+        "max_historical_stories": CWB_HISTORICAL_MAX_STORIES,
+        "height_to_street_width_ratio": CWB_HEIGHT_TO_STREET_RATIO,
         "ipadapter_weight": DEFAULT_IPADAPTER_WEIGHT,
         "ipadapter_end_at": DEFAULT_IPADAPTER_END_AT,
         "required_policy_matrix": {
@@ -395,13 +534,17 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "olive-green and cream double-decker tram, red and cream buses"
         ),
         "verified_architectural_features": (
-            "low-rise 5-story 1960s British Colonial Hong Kong reinforced concrete cantilevered Tong Lau buildings "
-            "with open balconies, horizontal window rows, ground-floor shopfront awnings, and projecting vertical Chinese signs"
+            "5-story 1960s Hong Kong concrete Tong Lau buildings with balconies, ground-floor shopfront awnings, vertical Chinese signs"
+        ),
+        "verified_vehicle_features": (
+            "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans"
+        ),
+        "verified_pedestrian_features": (
+            "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
         ),
         "verified_street_features": (
-            "wide sunlit asphalt avenue with embedded steel tram tracks, 1960s olive-green wooden-body double-decker Hongkong Tramways tram, "
-            "vintage red-and-cream CMB double-decker bus, classic black British Morris Oxford sedans, "
-            "and Hong Kong pedestrians in authentic 1960s short-sleeve collared shirts, trousers, cheongsam, and summer dresses"
+            "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, "
+            "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
         ),
     },
     {
@@ -416,7 +559,7 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
         "archive_source_title": "NYC Municipal Archives 1972 Broadway & 7th Avenue Times Square Color Archival Survey",
         "grounding_mode": "DIRECT_ARCHIVAL_EVIDENCE",
         "max_historical_stories": DEFAULT_CANYON_MAX_STORIES,
-        "height_to_street_width_ratio": 0.85,
+        "height_to_street_width_ratio": CANYON_HEIGHT_TO_STREET_RATIO,
         "ipadapter_weight": DEFAULT_IPADAPTER_WEIGHT,
         "ipadapter_end_at": DEFAULT_IPADAPTER_END_AT,
         "required_policy_matrix": {
@@ -442,12 +585,17 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "amber-gold, and classic painted theatre marquees, brownstone and buff brick masonry facades, bright chrome-bumper yellow taxicabs"
         ),
         "verified_architectural_features": (
-            "1970s New York Times Square masonry commercial buildings covered with large vintage hand-painted movie billboards, "
-            "exposed steel-frame SONY and Coca-Cola signs on central wedge tower, and classic broadway theatre marquees"
+            "1970s Times Square masonry buildings with hand-painted movie billboards, SONY and Coca-Cola wedge signs, theatre marquees"
+        ),
+        "verified_vehicle_features": (
+            "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans"
+        ),
+        "verified_pedestrian_features": (
+            "bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats"
         ),
         "verified_street_features": (
-            "wide asphalt Broadway intersection in natural daylight, boxy 1970s American chrome-bumper yellow Checker Marathon taxicabs, "
-            "vintage 1970s steel-body American sedans, and New York pedestrians in authentic 1970s flared trousers, trench coats, vintage jackets, and retro attire"
+            "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans, "
+            "bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats"
         ),
     },
     {
@@ -464,8 +612,8 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
         "era_keywords": ["1960", "1970", "70s", "七十年代"],
         "archive_source_title": "NYC Parks & Municipal Archives 1970s Central Park & Midtown Manhattan Skyline Collection",
         "grounding_mode": "DIRECT_ARCHIVAL_EVIDENCE",
-        "max_historical_stories": 55,
-        "height_to_street_width_ratio": 0.85,
+        "max_historical_stories": CENTRAL_PARK_MAX_STORIES,
+        "height_to_street_width_ratio": CANYON_HEIGHT_TO_STREET_RATIO,
         "ipadapter_weight": DEFAULT_IPADAPTER_WEIGHT,
         "ipadapter_end_at": DEFAULT_IPADAPTER_END_AT,
         "required_policy_matrix": {
@@ -490,12 +638,17 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "buff brick, and bronze-tinted 1970s Manhattan skyscrapers under natural daylight"
         ),
         "verified_architectural_features": (
-            "1970s Manhattan skyline bordering Central Park featuring classic limestone Art Deco and mid-century International Style skyscrapers "
-            "(Plaza Hotel, General Motors Building, Essex House style) without modern 2020s glass supertall needle towers"
+            "1970s Manhattan limestone Art Deco and mid-century skyscrapers bordering Central Park without modern glass supertalls"
+        ),
+        "verified_vehicle_features": (
+            "Central Park pathways and drives with cast-iron lampposts, wood-slat benches, and vintage 1970s sedans"
+        ),
+        "verified_pedestrian_features": (
+            "New Yorkers strolling in 1970s bell-bottom jeans, knitwear, and casual retro attire"
         ),
         "verified_street_features": (
-            "1970s Central Park pathways and park drives with vintage cast-iron lampposts, wood-slat park benches, "
-            "and New Yorkers strolling in authentic 1970s casual clothing, bell-bottom jeans, and vintage knitwear"
+            "Central Park pathways and drives with cast-iron lampposts, wood-slat benches, and vintage 1970s sedans, "
+            "New Yorkers strolling in 1970s bell-bottom jeans, knitwear, and casual retro attire"
         ),
     },
     {
@@ -514,8 +667,8 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
         "era_keywords": ["1950", "1960", "1970", "1980", "六十年代", "七十年代"],
         "archive_source_title": "HK Lands Department Historical Coastline & Taikoo Dockyard / Victoria Harbour Archives",
         "grounding_mode": "DIRECT_ARCHIVAL_EVIDENCE",
-        "max_historical_stories": 6,
-        "height_to_street_width_ratio": 0.42,
+        "max_historical_stories": WATERFRONT_HISTORICAL_MAX_STORIES,
+        "height_to_street_width_ratio": WATERFRONT_HEIGHT_TO_STREET_RATIO,
         "ipadapter_weight": DEFAULT_IPADAPTER_WEIGHT,
         "ipadapter_end_at": DEFAULT_IPADAPTER_END_AT,
         "required_policy_matrix": {
@@ -535,19 +688,23 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "CENTRAL_BACKDROP": "GEOMORPHIC_CHANGE",
             "LEFT_FACADE": "REPLACE",
             "RIGHT_FACADE": "REPLACE",
-            "STREET_CORRIDOR": "GEOMORPHIC_CHANGE",
         },
         "verified_color_palette_prompt": (
             "full-color 1960s Kodachrome archival daylight photograph, weathered terracotta red-brick industrial workshops, "
             "oxide-red and slate-grey steel portal cranes, warm granite stone seawalls, deep greenish-blue Victoria Harbour water"
         ),
         "verified_architectural_features": (
-            "1960s Taikoo Dockyard coastal industrial complex, red-brick machine shops, sloping concrete slipways, "
-            "steel hammerhead cranes, and stone quay walls against green mountain foothills"
+            "1960s Taikoo Dockyard red-brick workshops, sloping concrete slipways, steel hammerhead cranes, stone quay walls"
+        ),
+        "verified_vehicle_features": (
+            "open greenish-blue Victoria Harbour water, dry dock basins, moored red-black cargo steamships and tugboats"
+        ),
+        "verified_pedestrian_features": (
+            "dockyard workers in 1960s industrial workwear along the granite masonry seawall"
         ),
         "verified_street_features": (
-            "open greenish-blue harbour water, dry dock basins, moored steel cargo steamships with red-and-black hulls, "
-            "tugboats, and dockyard workers in 1960s industrial workwear along the masonry seawall"
+            "open greenish-blue Victoria Harbour water, dry dock basins, moored red-black cargo steamships and tugboats, "
+            "dockyard workers in 1960s industrial workwear along the granite masonry seawall"
         ),
     },
 ]
@@ -583,16 +740,23 @@ def _ensure_evidence_registry_on_disk() -> List[Dict[str, Any]]:
         return DEFAULT_PHASE1_EVIDENCE_CARDS
 
 
-def _is_monochrome_image(image_bytes: bytes) -> bool:
-    """檢測歷史參考照片是否為黑白灰階相片，以啟動結構與色彩解耦。"""
+def _measure_mean_hsv_saturation(image_bytes: bytes) -> Optional[float]:
+    """確定性量測影像平均 HSV 飽和度 (0~255)，供參考圖與生成圖客觀色彩空間判定共用。"""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             hsv_img = img.convert("HSV")
-            sat_channel = np.array(hsv_img)[:, :, 1]
-            mean_sat = float(np.mean(sat_channel))
-            return mean_sat < MONOCHROME_SATURATION_THRESHOLD
+            sat_channel = np.array(hsv_img)[:, :, HSV_SATURATION_CHANNEL_INDEX]
+            return round(float(np.mean(sat_channel)), LUMA_ROUND_DIGITS)
     except Exception:
+        return None
+
+
+def _is_monochrome_image(image_bytes: bytes) -> bool:
+    """檢測歷史參考照片是否為黑白灰階相片，以啟動結構與色彩解耦。"""
+    mean_sat = _measure_mean_hsv_saturation(image_bytes)
+    if mean_sat is None:
         return False
+    return mean_sat < MONOCHROME_SATURATION_THRESHOLD
 
 
 def _detect_daylight_illumination(image_bytes: bytes) -> Tuple[float, bool]:
@@ -601,11 +765,83 @@ def _detect_daylight_illumination(image_bytes: bytes) -> Tuple[float, bool]:
         with Image.open(io.BytesIO(image_bytes)) as img:
             gray_arr = np.array(img.convert("L"), dtype=np.float32)
             mean_luma = float(np.mean(gray_arr))
-            return round(mean_luma, 1), (
+            return round(mean_luma, LUMA_ROUND_DIGITS), (
                 mean_luma >= DAYLIGHT_LUMINANCE_THRESHOLD
             )
     except Exception:
         return DEFAULT_NEUTRAL_LUMA, True
+
+
+def _extract_era_query_spec(
+    year: str,
+) -> Tuple[Optional[int], Optional[int], Tuple[str, ...]]:
+    """
+    從用戶請求年份字串提取 (精準4位數年份, 10年代起點, 年代別名詞組)。
+    例如 '1960s' -> (None, 1960, ('1960', '60s', '六十年代', '60年代'))；
+    '1972' -> (1972, 1970, ('1970', '70s', '七十年代', '70年代'))。
+    """
+    year_str = str(year or "").strip().lower()
+    exact_year: Optional[int] = None
+    target_decade: Optional[int] = None
+
+    m4 = re.search(YEAR_FOUR_DIGIT_PATTERN, year_str)
+    if m4:
+        parsed_year = int(m4.group(FIRST_ITEM_INDEX))
+        target_decade = (parsed_year // DECADE_SPAN_YEARS) * DECADE_SPAN_YEARS
+        if not year_str.endswith("s") and parsed_year != target_decade:
+            exact_year = parsed_year
+    else:
+        m2 = re.search(DECADE_TWO_DIGIT_PATTERN, year_str)
+        if m2:
+            target_decade = CENTURY_1900_BASE + (
+                int(m2.group(SECOND_ITEM_INDEX)) * DECADE_SPAN_YEARS
+            )
+        else:
+            for dec, aliases in DECADE_TEXT_ALIASES.items():
+                if any(a in year_str for a in aliases):
+                    target_decade = dec
+                    break
+
+    aliases_out: Tuple[str, ...] = (
+        DECADE_TEXT_ALIASES.get(target_decade, (str(target_decade),))
+        if target_decade is not None
+        else ()
+    )
+    return exact_year, target_decade, aliases_out
+
+
+def _score_candidate_reference_file(
+    fname_lower: str,
+    card_loc_kws: List[str],
+    exact_year: Optional[int],
+    target_decade: Optional[int],
+    era_aliases: Tuple[str, ...],
+    is_mono: bool,
+) -> int:
+    """為樣本庫候選歷史舊照計算「地點＋目標年代精準度＋全彩優先」綜合評分 (黑名單 #5)。"""
+    if not any(lk in fname_lower for lk in card_loc_kws):
+        return ZERO_COUNT
+
+    score = REF_SCORE_LOCATION_MATCH
+    file_years = [int(y) for y in re.findall(YEAR_FOUR_DIGIT_PATTERN, fname_lower)]
+    decade_matched = False
+
+    if target_decade is not None:
+        if any(
+            (fy // DECADE_SPAN_YEARS) * DECADE_SPAN_YEARS == target_decade
+            for fy in file_years
+        ):
+            decade_matched = True
+        elif any(alias in fname_lower for alias in era_aliases):
+            decade_matched = True
+
+    if decade_matched:
+        score += REF_SCORE_DECADE_MATCH
+    if exact_year is not None and exact_year in file_years:
+        score += REF_SCORE_EXACT_YEAR_BONUS
+    if not is_mono:
+        score += REF_SCORE_FULL_COLOR_BONUS
+    return score
 
 
 def retrieve_historical_evidence_context(
@@ -621,16 +857,36 @@ def retrieve_historical_evidence_context(
     )
 
     loc_lower = (location or "").lower()
+    exact_year, target_decade, era_aliases = _extract_era_query_spec(year)
+
+    # 1. 地點 + 年代雙重計分匹配最佳證據卡
     matched_card: Optional[Dict[str, Any]] = None
+    best_card_score = ZERO_COUNT
     for card in cards:
-        loc_kws = card.get("location_keywords", [])
-        if any(kw in loc_lower for kw in loc_kws):
+        loc_kws = [k.lower() for k in card.get("location_keywords", [])]
+        if not any(kw in loc_lower for kw in loc_kws):
+            continue
+        c_score = CARD_SCORE_LOCATION_MATCH
+        era_kws = [e.lower() for e in card.get("era_keywords", [])]
+        if target_decade is not None and any(
+            alias in era_kws for alias in era_aliases
+        ):
+            c_score += CARD_SCORE_ERA_MATCH
+        if c_score > best_card_score:
+            best_card_score = c_score
             matched_card = card
-            break
 
     if matched_card is None:
+        loc_slug = re.sub(r"[^A-Z0-9]", "", location.upper())[
+            :PROXY_LOCATION_PREFIX_LEN
+        ]
+        year_slug = (
+            re.sub(r"[^0-9]", "", year)[:PROXY_YEAR_PREFIX_LEN] or "ERA"
+        )
+        proxy_vehicle_desc = f"{year} {location} period street surface and vintage period vehicles"
+        proxy_pedestrian_desc = f"local pedestrians walking in authentic {year} period attire"
         matched_card = {
-            "evidence_ref_id": f"PROXY_{re.sub(r'[^A-Z0-9]', '', location.upper())[:8]}_{re.sub(r'[^0-9]', '', year)[:4] or 'ERA'}",
+            "evidence_ref_id": f"PROXY_{loc_slug}_{year_slug}",
             "location_keywords": [loc_lower],
             "archive_source_title": f"Spatial-Temporal Neighboring District Proxy for {location} ({year})",
             "grounding_mode": "SPATIAL_TEMPORAL_PROXY",
@@ -656,14 +912,18 @@ def retrieve_historical_evidence_context(
                 "STREET_CORRIDOR": "REPLACE",
             },
             "verified_color_palette_prompt": f"full-color {year} Kodachrome archival photograph, natural daylight, authentic period material colors",
-            "verified_architectural_features": f"authentic {year} {location} regional mid-to-low-rise vernacular architecture matching neighboring street proportions",
-            "verified_street_features": f"authentic {year} {location} period street surface, period vehicles, and pedestrians in authentic {year} attire",
+            "verified_architectural_features": f"{year} {location} regional low-rise vernacular buildings with shopfronts and period signage",
+            "verified_vehicle_features": proxy_vehicle_desc,
+            "verified_pedestrian_features": proxy_pedestrian_desc,
+            "verified_street_features": f"{proxy_vehicle_desc}, {proxy_pedestrian_desc}",
         }
 
+    # 2. 全目錄掃描並按「地點 + 目標年代精準配對 + 全彩優先」選出最高分歷史參考照
     card_loc_kws = [k.lower() for k in matched_card.get("location_keywords", [])]
     discovered_sample_files: List[str] = []
     matched_ref_image_path: Optional[str] = None
     matched_ref_image_bytes: Optional[bytes] = None
+    best_ref_score = ZERO_COUNT
     fallback_color_ref_bytes: Optional[bytes] = None
     fallback_color_ref_name: Optional[str] = None
 
@@ -696,10 +956,16 @@ def retrieve_historical_evidence_context(
                     fallback_color_ref_bytes = f_bytes
                     fallback_color_ref_name = fname
 
-                if (
-                    any(lk in fname_lower for lk in card_loc_kws)
-                    and matched_ref_image_bytes is None
-                ):
+                candidate_score = _score_candidate_reference_file(
+                    fname_lower=fname_lower,
+                    card_loc_kws=card_loc_kws,
+                    exact_year=exact_year,
+                    target_decade=target_decade,
+                    era_aliases=era_aliases,
+                    is_mono=is_mono,
+                )
+                if candidate_score > best_ref_score:
+                    best_ref_score = candidate_score
                     matched_ref_image_path = full_path
                     matched_ref_image_bytes = f_bytes
         except Exception as e:
@@ -717,12 +983,13 @@ def retrieve_historical_evidence_context(
     )
 
     ref_label = (
-        f"{os.path.basename(matched_ref_image_path)} ({'黑白結構參考+彩色色譜補償' if ref_is_monochrome else '全彩歷史參考圖'})"
+        f"{os.path.basename(matched_ref_image_path)} (配對得分={best_ref_score}, {'黑白結構參考+彩色色譜補償' if ref_is_monochrome else '全彩歷史參考圖'})"
         if matched_ref_image_path
         else f"結構化證據卡 + 懷舊彩色色譜 ({fallback_color_ref_name or '內建色票'})"
     )
     logger.info(
         f"📚 [Stage 1 歷史證據模態] 樣本庫: '{sample_dir}' (共 {len(discovered_sample_files)} 檔) | "
+        f"請求年代: {year} (目標10年代={target_decade}) | "
         f"證據卡: {matched_card['evidence_ref_id']} | 匹配參考源: {ref_label} | "
         f"原圖明度: {input_luma} ({'日間守恆模式' if input_is_daylight else '原圖低光模式'})"
     )
@@ -733,6 +1000,7 @@ def retrieve_historical_evidence_context(
         "discovered_sample_count": len(discovered_sample_files),
         "reference_image_path": matched_ref_image_path,
         "reference_image_bytes": matched_ref_image_bytes,
+        "reference_match_score": best_ref_score,
         "reference_is_monochrome": ref_is_monochrome,
         "color_reference_bytes": color_ref_bytes,
         "input_luma": input_luma,
@@ -764,7 +1032,7 @@ class ProtectedZone(BaseModel):
 
 
 class VLMResponse(BaseModel):
-    schema_version: str = Field(default="v10.5_cot_geometric")
+    schema_version: str = Field(default=COT_SCHEMA_VERSION)
     reasoning_steps: List[str]
     pass_validation: bool
     error_level: str
@@ -775,7 +1043,7 @@ class VLMResponse(BaseModel):
 
 
 # ==============================================================================
-# 5. v10.5 跨年代場景變化圖 & 三圖對照盲測取證 QA Schema
+# 5. 跨年代場景變化圖 & 三圖對照盲測取證 QA Schema (版本同步 PIPELINE_VERSION_TAG)
 # ==============================================================================
 class LandmarkCorrespondenceSchema(BaseModel):
     landmark_id: str
@@ -832,7 +1100,7 @@ class RegionContractSchema(BaseModel):
 
 
 class ReconstructionPlanResponse(BaseModel):
-    schema_version: str = Field(default="v10.5_scene_change_graph")
+    schema_version: str = Field(default=PLAN_SCHEMA_VERSION)
     reasoning_steps: List[str]
     already_historically_authentic: bool
     primary_archetype: str
@@ -847,7 +1115,9 @@ class VisualEvidenceInventory(BaseModel):
     media_style_classification: str = Field(
         description="Must be one of: 'AUTHENTIC_PHOTOGRAPH', 'CARTOON_OR_ILLUSTRATION', 'VIDEO_GAME_3D_RENDER', 'PAINTING_OR_POSTER'."
     )
-    is_photorealistic_documentary_photo: bool
+    is_photorealistic_documentary_photo: bool = Field(
+        description="True ONLY IF the image looks like a genuine optical archival photograph with realistic surface textures. False if it shows cartoon/illustrative shading, large flat untextured solid-color barrier walls/panels, smooth plastic-like asphalt, or 3D video game rendering."
+    )
     is_full_color_not_monochrome: bool = Field(
         description="True ONLY IF the Candidate Generated Image is a full-color photograph. False if black-and-white, greyscale, or monochromatic."
     )
@@ -858,9 +1128,11 @@ class VisualEvidenceInventory(BaseModel):
     estimated_max_building_stories: int
     visible_sky_bbox_xyxy: List[float]
     primary_vehicle_bbox_xyxy: List[float]
-    vehicles_structurally_realistic_and_on_lanes: bool
+    vehicles_structurally_realistic_and_on_lanes: bool = Field(
+        description="True ONLY IF vehicles are period-authentic, structurally intact, properly positioned on lanes, NOT conjoined/fused/merged/double-bodied, and NOT oversized blurry car roofs/hoods obstructing the foreground."
+    )
     pedestrians_attire_and_appearance_authentic: bool = Field(
-        description="True ONLY IF visible pedestrians wear period-authentic clothing with natural human proportions (NOT modern 2020s clothing/backpacks/smartphones and NOT distorted/ghostly blobs)."
+        description="True ONLY IF visible pedestrians wear period-authentic clothing with natural human proportions AND existing foreground crosswalk crowds from IMAGE 1 were NOT erased or obscured by an oversized blurry foreground car roof/hood."
     )
 
 
@@ -900,7 +1172,7 @@ class Track2HistoricalEvidenceAudit(BaseModel):
 
 
 class DualTrackQAResponse(BaseModel):
-    schema_version: str = Field(default="v10.5_tri_modal_auditor")
+    schema_version: str = Field(default=QA_SCHEMA_VERSION)
     reasoning_steps: List[str]
     visual_evidence_inventory: VisualEvidenceInventory
     zone_audits: List[ZoneAuditItem]
@@ -922,7 +1194,10 @@ def _detect_mime_type(image_bytes: bytes) -> str:
         return "image/png"
     if image_bytes.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
-    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+    if (
+        image_bytes.startswith(b"RIFF")
+        and image_bytes[WEBP_HEADER_START_IDX:WEBP_HEADER_END_IDX] == b"WEBP"
+    ):
         return "image/webp"
     return "image/png"
 
@@ -968,7 +1243,7 @@ def _normalize_ratio(
         f_val = float(val)
         if f_val > RATIO_MAX:
             f_val = f_val / float(LEGACY_COORD_SCALE)
-        return max(RATIO_MIN, min(RATIO_MAX, round(f_val, 4)))
+        return max(RATIO_MIN, min(RATIO_MAX, round(f_val, RATIO_ROUND_DIGITS)))
     except (ValueError, TypeError):
         return default_val
 
@@ -996,30 +1271,68 @@ def _sanitize_box_ratios(
     }
 
 
-def _normalize_topological_zone(raw_zone: Any, sem_cls: str) -> str:
+def _normalize_topological_zone(
+    raw_zone: Any,
+    sem_cls: str,
+    region_id: str = "",
+    rel_relation: str = "",
+) -> str:
+    """
+    交叉核對 region_id、semantic_class、relative_topology_relation 與 raw_zone：
+    杜絕因 LLM 誤填 topological_zone 而令立面合約被錯判成底部街道矩形。
+    """
     valid_values = {e.value for e in TopologicalZoneType}
     z_str = str(raw_zone or "").strip().upper()
+    rid_upper = str(region_id or "").strip().upper()
+    sem_upper = str(sem_cls or "").strip().upper()
+    rel_upper = str(rel_relation or "").strip().upper()
+
+    if "LEFT" in rid_upper and ("FACADE" in rid_upper or "BUILDING" in sem_upper):
+        return TopologicalZoneType.LEFT_FACADE.value
+    if "RIGHT" in rid_upper and (
+        "FACADE" in rid_upper or "BUILDING" in sem_upper
+    ):
+        return TopologicalZoneType.RIGHT_FACADE.value
+    if "CENTRAL" in rid_upper or "BACKDROP" in rid_upper:
+        return TopologicalZoneType.CENTRAL_BACKDROP.value
+    if "RIDGE" in rid_upper or "MOUNTAIN" in rid_upper:
+        return TopologicalZoneType.LOCKED_RIDGELINE.value
+    if "WATER" in rid_upper or "DOCK" in rid_upper or "HARBOUR" in rid_upper:
+        return TopologicalZoneType.WATER_AND_DOCKYARD.value
+    if "SKY" in rid_upper:
+        return TopologicalZoneType.SKY_CANVAS.value
+
+    if z_str == TopologicalZoneType.STREET_CORRIDOR.value and (
+        "BUILDING" in sem_upper or "FACADE" in sem_upper
+    ):
+        if "LEFT" in rel_upper:
+            return TopologicalZoneType.LEFT_FACADE.value
+        if "RIGHT" in rel_upper:
+            return TopologicalZoneType.RIGHT_FACADE.value
+        return TopologicalZoneType.CENTRAL_BACKDROP.value
+
     if z_str in valid_values:
         return z_str
-    s_upper = f"{z_str} {sem_cls}".upper()
-    if "SKY" in s_upper:
+
+    combined = f"{rid_upper} {z_str} {sem_upper} {rel_upper}"
+    if "SKY" in combined:
         return TopologicalZoneType.SKY_CANVAS.value
+    if "MOUNTAIN" in combined or "RIDGE" in combined:
+        return TopologicalZoneType.LOCKED_RIDGELINE.value
+    if "WATER" in combined or "DOCK" in combined or "HARBOUR" in combined:
+        return TopologicalZoneType.WATER_AND_DOCKYARD.value
+    if "LEFT" in combined:
+        return TopologicalZoneType.LEFT_FACADE.value
+    if "RIGHT" in combined:
+        return TopologicalZoneType.RIGHT_FACADE.value
     if (
-        "STREET" in s_upper
-        or "ROAD" in s_upper
-        or "TRAFFIC" in s_upper
-        or "VEHICLE" in s_upper
-        or "WALKWAY" in s_upper
+        "STREET" in combined
+        or "ROAD" in combined
+        or "TRAFFIC" in combined
+        or "VEHICLE" in combined
+        or "WALKWAY" in combined
     ):
         return TopologicalZoneType.STREET_CORRIDOR.value
-    if "LEFT" in s_upper:
-        return TopologicalZoneType.LEFT_FACADE.value
-    if "RIGHT" in s_upper:
-        return TopologicalZoneType.RIGHT_FACADE.value
-    if "WATER" in s_upper or "DOCK" in s_upper or "HARBOUR" in s_upper:
-        return TopologicalZoneType.WATER_AND_DOCKYARD.value
-    if "MOUNTAIN" in s_upper or "RIDGE" in s_upper:
-        return TopologicalZoneType.LOCKED_RIDGELINE.value
     return TopologicalZoneType.CENTRAL_BACKDROP.value
 
 
@@ -1108,15 +1421,19 @@ def _apply_polygon_and_sync_fields(
     poly_xy: List[List[float]],
 ) -> None:
     """由單一多邊形頂點清單自動派生 box_ratios、polygon_xy_ratios_flat 與 bbox_xyxy_1000，確保 100% 數學恆等。"""
-    xs = [pt[0] for pt in poly_xy]
-    ys = [pt[1] for pt in poly_xy]
+    xs = [pt[FIRST_ITEM_INDEX] for pt in poly_xy]
+    ys = [pt[SECOND_ITEM_INDEX] for pt in poly_xy]
     box_ratios = _sanitize_box_ratios(min(xs), min(ys), max(xs), max(ys))
     contract.update(box_ratios)
     contract["polygon_xy_ratios"] = [
-        [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in poly_xy
+        [
+            round(float(pt[FIRST_ITEM_INDEX]), RATIO_ROUND_DIGITS),
+            round(float(pt[SECOND_ITEM_INDEX]), RATIO_ROUND_DIGITS),
+        ]
+        for pt in poly_xy
     ]
     contract["polygon_xy_ratios_flat"] = [
-        round(float(coord), 4)
+        round(float(coord), RATIO_ROUND_DIGITS)
         for pt in contract["polygon_xy_ratios"]
         for coord in pt
     ]
@@ -1141,35 +1458,17 @@ def _build_perspective_aligned_polygon(
     sky_cutoff_y: float,
     vp_x: float,
     vp_y: float,
+    road_top_y: float,
     box_ratios: Dict[str, float],
     has_locked_ridgeline: bool = False,
 ) -> List[List[float]]:
     """
-    v10.5 全地貌三模態「100% 無重疊鑲嵌分區」多邊形生成器 (修復 P0-3 遮罩重疊覆蓋漏洞)：
-    - 所有立面與中央背景下緣嚴格切齊至 road_y (0.72)，STREET_CORRIDOR 嚴格由 road_y 開始至 1.0，零重疊！
-    1. DEMOLISH_TO_WATER_LEVEL (太古船塢、灣仔會展填海還原海域)：
-       - 頂部天空與遠山鎖定 (0.0~0.36)，中層岸線分塊 (0.36~0.52)，下層填海轉水域 (0.52~1.0)。
-    2. TRUNCATE_TO_LOW_RISE (銅鑼灣 5-6 層唐樓街景)：
-       - 以實測消失點 vp_x 動態切分 xl / xr，五區精準鑲嵌填滿 1.0 x 1.0 畫布。
-    3. KEEP_CANYON_MASS / EXTRUDE_HISTORICAL_MASS (時代廣場、曼克頓中央公園摩天樓)：
-       - 左右立面直達頂部 (0.0~xl 與 xr~1.0)，中央 SKY_CANVAS 與 CENTRAL_BACKDROP 以互補幾何無重疊拼接。
+    全地貌三模態「100% 無重疊對稱鑲嵌分區」多邊形生成器：
+    使用共用 compute_corridor_x_bounds(vp_x) 與動態 road_top_y 確保左右立面與走廊無斷層對齊。
     """
-    xl = round(
-        max(
-            MIN_CORRIDOR_X_LEFT_BOUND,
-            min(MAX_CORRIDOR_X_LEFT_BOUND, vp_x - CORRIDOR_HALF_SPAN_X),
-        ),
-        4,
-    )
-    xr = round(
-        max(
-            MIN_CORRIDOR_X_RIGHT_BOUND,
-            min(MAX_CORRIDOR_X_RIGHT_BOUND, vp_x + CORRIDOR_HALF_SPAN_X),
-        ),
-        4,
-    )
+    xl, xr = compute_corridor_x_bounds(vp_x)
     outer_y = PERSPECTIVE_OUTER_ROOF_Y_RATIO
-    road_y = DEFAULT_ROAD_TOP_Y_RATIO
+    road_y = road_top_y
 
     # 模態 A：填海地貌還原海域/船塢 (DEMOLISH_TO_WATER_LEVEL)
     if vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value:
@@ -1270,13 +1569,15 @@ def _build_perspective_aligned_polygon(
                 [RATIO_MIN, RATIO_MAX],
             ]
 
-    # 模態 C：歷史摩天大樓/都會峽谷/公園天際線模式 (KEEP_CANYON_MASS / EXTRUDE_HISTORICAL_MASS) —— 100% 嚴格無重疊鑲嵌
-    mid_x = round(0.5 * (xl + xr), 4)
+    # 模態 C：歷史摩天大樓/都會峽谷/公園天際線模式 (KEEP_CANYON_MASS / EXTRUDE_HISTORICAL_MASS)
+    mid_x = round(MIDPOINT_FACTOR * (xl + xr), RATIO_ROUND_DIGITS)
     c_l = round(
-        max(xl + MIN_RATIO_SPAN, mid_x - CANYON_TOWER_HALF_SPAN_X), 4
+        max(xl + MIN_RATIO_SPAN, mid_x - CANYON_TOWER_HALF_SPAN_X),
+        RATIO_ROUND_DIGITS,
     )
     c_r = round(
-        min(xr - MIN_RATIO_SPAN, mid_x + CANYON_TOWER_HALF_SPAN_X), 4
+        min(xr - MIN_RATIO_SPAN, mid_x + CANYON_TOWER_HALF_SPAN_X),
+        RATIO_ROUND_DIGITS,
     )
 
     if topo_zone == TopologicalZoneType.SKY_CANVAS.value:
@@ -1328,6 +1629,57 @@ def _build_perspective_aligned_polygon(
     return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
 
 
+def _extract_structured_entity_features(
+    evidence_card: Dict[str, Any],
+    input_is_daylight: bool,
+) -> Tuple[str, str, str, str]:
+    """
+    由證據卡提取並清洗正交三實體槽 (建築 / 載具 / 行人) 與向後相容街道描述。
+    """
+    arch_feat = _strip_haze_and_degrading_terms(
+        str(evidence_card.get("verified_architectural_features", "")),
+        enforce_daylight=input_is_daylight,
+    )
+    vehicle_feat = _strip_haze_and_degrading_terms(
+        str(evidence_card.get("verified_vehicle_features", "")),
+        enforce_daylight=input_is_daylight,
+    )
+    pedestrian_feat = _strip_haze_and_degrading_terms(
+        str(evidence_card.get("verified_pedestrian_features", "")),
+        enforce_daylight=input_is_daylight,
+    )
+    raw_street = str(evidence_card.get("verified_street_features", ""))
+    if vehicle_feat or pedestrian_feat:
+        street_feat = ", ".join(
+            part for part in (vehicle_feat, pedestrian_feat) if part
+        )
+    else:
+        street_feat = _strip_haze_and_degrading_terms(
+            raw_street, enforce_daylight=input_is_daylight
+        )
+    return arch_feat, vehicle_feat, pedestrian_feat, street_feat
+
+
+def _build_zone_positive_prompt(
+    topo_zone: str,
+    evidence_card: Dict[str, Any],
+    input_is_daylight: bool,
+) -> str:
+    arch_feat, _, _, street_feat = _extract_structured_entity_features(
+        evidence_card, input_is_daylight
+    )
+    if topo_zone in (
+        TopologicalZoneType.STREET_CORRIDOR.value,
+        TopologicalZoneType.WATER_AND_DOCKYARD.value,
+    ):
+        return street_feat
+    if topo_zone == TopologicalZoneType.SKY_CANVAS.value:
+        return "clear natural daylight blue sky, realistic atmospheric horizon"
+    if topo_zone == TopologicalZoneType.LOCKED_RIDGELINE.value:
+        return "natural green mountain ridgeline under daylight sky"
+    return arch_feat
+
+
 def _sanitize_and_enrich_plan(
     plan_dict: Dict[str, Any],
     year: str,
@@ -1335,8 +1687,9 @@ def _sanitize_and_enrich_plan(
     evidence_context: Dict[str, Any],
 ) -> Dict[str, Any]:
     safe_year = re.sub(r"[^a-zA-Z0-9]", "", str(year)) or "ERA"
-    plan_id = f"PLAN_{safe_year}_{uuid.uuid4().hex[:8].upper()}"
+    plan_id = f"PLAN_{safe_year}_{uuid.uuid4().hex[:PLAN_ID_HEX_LEN].upper()}"
     plan_dict["plan_id"] = plan_id
+    plan_dict["schema_version"] = PLAN_SCHEMA_VERSION
 
     evidence_card = evidence_context["evidence_card"]
     grounding_mode = evidence_card.get(
@@ -1351,18 +1704,28 @@ def _sanitize_and_enrich_plan(
     color_palette_prompt = _strip_haze_and_degrading_terms(
         raw_palette, enforce_daylight=input_is_daylight
     )
+    arch_feat, vehicle_feat, pedestrian_feat, street_feat = (
+        _extract_structured_entity_features(evidence_card, input_is_daylight)
+    )
     is_proxy_mode = grounding_mode == "SPATIAL_TEMPORAL_PROXY"
 
     plan_dict["evidence_ref_id"] = evidence_ref_id
     plan_dict["grounding_mode"] = grounding_mode
     plan_dict["max_historical_stories"] = max_hist_stories
     plan_dict["verified_color_palette_prompt"] = color_palette_prompt
+    plan_dict["verified_architectural_features"] = arch_feat
+    plan_dict["verified_vehicle_features"] = vehicle_feat
+    plan_dict["verified_pedestrian_features"] = pedestrian_feat
+    plan_dict["verified_street_features"] = street_feat
     plan_dict["archive_source_title"] = evidence_card.get(
         "archive_source_title", ""
     )
     plan_dict["sample_dir_indexed"] = evidence_context.get("sample_dir", "")
     plan_dict["reference_image_path"] = evidence_context.get(
         "reference_image_path"
+    )
+    plan_dict["reference_match_score"] = evidence_context.get(
+        "reference_match_score", ZERO_COUNT
     )
     plan_dict["reference_is_monochrome"] = evidence_context.get(
         "reference_is_monochrome", False
@@ -1380,9 +1743,8 @@ def _sanitize_and_enrich_plan(
 
     vis_arch = plan_dict.get("visual_archetype", {})
     if isinstance(vis_arch, dict):
-        verified_arch = evidence_card.get("verified_architectural_features", "")
         vis_arch["architectural_prompt"] = _strip_haze_and_degrading_terms(
-            f"{color_palette_prompt}, {verified_arch}",
+            f"{color_palette_prompt}, {arch_feat}",
             enforce_daylight=input_is_daylight,
         )
 
@@ -1447,7 +1809,10 @@ def _sanitize_and_enrich_plan(
     )
 
     sky_cutoff_y_ratio = (
-        round(max(MIN_SKY_CUTOFF_Y_RATIO, RATIO_MAX - max_arch_h), 4)
+        round(
+            max(MIN_SKY_CUTOFF_Y_RATIO, RATIO_MAX - max_arch_h),
+            RATIO_ROUND_DIGITS,
+        )
         if enforce_sky_truncation
         else (
             WATERFRONT_RIDGE_Y_BOTTOM
@@ -1455,6 +1820,11 @@ def _sanitize_and_enrich_plan(
             == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
             else CANYON_SKY_SIDE_Y_BOTTOM
         )
+    )
+    road_top_y_ratio = (
+        WATERFRONT_WATER_Y_TOP
+        if vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
+        else compute_road_top_y_ratio(vp_y, sky_cutoff_y_ratio)
     )
     realistic_min_sky = (
         round(
@@ -1465,16 +1835,17 @@ def _sanitize_and_enrich_plan(
                     sky_cutoff_y_ratio * PERSPECTIVE_SKY_AREA_DISCOUNT,
                 ),
             ),
-            4,
+            RATIO_ROUND_DIGITS,
         )
         if enforce_sky_truncation
         else CANYON_MIN_SKY_VISIBILITY_RATIO
     )
     geo["vanishing_point_x_ratio"] = vp_x
     geo["vanishing_point_y_ratio"] = vp_y
+    geo["road_top_y_ratio"] = road_top_y_ratio
     geo["max_architecture_height_ratio"] = max_arch_h
     geo["outer_wing_max_height_ratio"] = (
-        round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, 4)
+        round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, RATIO_ROUND_DIGITS)
         if enforce_sky_truncation
         else RATIO_MAX
     )
@@ -1482,7 +1853,7 @@ def _sanitize_and_enrich_plan(
     plan_dict["geography_profile"] = geo
 
     landmarks = plan_dict.get("conjugate_landmarks", [])
-    if not isinstance(landmarks, list) or len(landmarks) == 0:
+    if not isinstance(landmarks, list) or len(landmarks) == ZERO_COUNT:
         landmarks = [
             {
                 "landmark_id": "anchor_corridor_vp",
@@ -1493,21 +1864,28 @@ def _sanitize_and_enrich_plan(
             }
         ]
     plan_dict["conjugate_landmarks"] = landmarks
-    primary_anchor_id = landmarks[0].get("landmark_id", "anchor_corridor_vp")
+    primary_anchor_id = landmarks[FIRST_ITEM_INDEX].get(
+        "landmark_id", "anchor_corridor_vp"
+    )
 
     contracts = plan_dict.get("region_contracts", [])
     sanitized_contracts: List[Dict[str, Any]] = []
     seen_zones: Set[str] = set()
 
-    for idx, contract in enumerate(contracts):
+    for contract in contracts:
         if not isinstance(contract, dict):
             continue
 
         sem_cls = str(contract.get("semantic_class", "structure"))
+        raw_rid = str(contract.get("region_id", ""))
+        raw_rel = str(contract.get("relative_topology_relation", ""))
         topo_zone = _normalize_topological_zone(
-            contract.get("topological_zone"), sem_cls
+            raw_zone=contract.get("topological_zone"),
+            sem_cls=sem_cls,
+            region_id=raw_rid,
+            rel_relation=raw_rel,
         )
-        # 在非水岸模式或已有 STREET_CORRIDOR 時避免重複 WATER_AND_DOCKYARD 疊加
+
         if (
             topo_zone == TopologicalZoneType.WATER_AND_DOCKYARD.value
             and TopologicalZoneType.STREET_CORRIDOR.value in seen_zones
@@ -1521,7 +1899,15 @@ def _sanitize_and_enrich_plan(
         if topo_zone in seen_zones:
             continue
         seen_zones.add(topo_zone)
+
         contract["topological_zone"] = topo_zone
+        contract["region_id"] = f"reg_{topo_zone.lower()}"
+        contract["semantic_class"] = CANONICAL_ZONE_SEMANTIC_CLASS.get(
+            topo_zone, topo_zone.lower()
+        )
+        contract["layer_index"] = CANONICAL_ZONE_LAYER_INDEX.get(
+            topo_zone, LAYER_INDEX_MESO_STRUCTURE
+        )
 
         raw_box = _sanitize_box_ratios(
             contract.get("x_min_ratio", RATIO_MIN),
@@ -1536,31 +1922,22 @@ def _sanitize_and_enrich_plan(
             sky_cutoff_y=sky_cutoff_y_ratio,
             vp_x=vp_x,
             vp_y=vp_y,
+            road_top_y=road_top_y_ratio,
             box_ratios=raw_box,
             has_locked_ridgeline=is_waterfront_lock_mode,
         )
         _apply_polygon_and_sync_fields(contract, aligned_poly)
 
-        layer_idx = int(contract.get("layer_index", LAYER_INDEX_MESO_STRUCTURE))
-        contract["layer_index"] = max(
-            LAYER_INDEX_MACRO_BACKDROP, min(LAYER_INDEX_MICRO_ENTITIES, layer_idx)
+        contract["regional_positive_prompt"] = _build_zone_positive_prompt(
+            topo_zone=topo_zone,
+            evidence_card=evidence_card,
+            input_is_daylight=input_is_daylight,
         )
-
-        if topo_zone in (
-            TopologicalZoneType.STREET_CORRIDOR.value,
-            TopologicalZoneType.WATER_AND_DOCKYARD.value,
-        ):
-            zone_pos = evidence_card.get("verified_street_features", "")
-        elif topo_zone in (
-            TopologicalZoneType.SKY_CANVAS.value,
-            TopologicalZoneType.LOCKED_RIDGELINE.value,
-        ):
-            zone_pos = "clear natural daylight blue sky, realistic atmospheric horizon"
-        else:
-            zone_pos = evidence_card.get("verified_architectural_features", "")
-
-        contract["regional_positive_prompt"] = _strip_haze_and_degrading_terms(
-            zone_pos, enforce_daylight=input_is_daylight
+        contract["regional_negative_prompt"] = DEFAULT_ZONE_NEGATIVE_PROMPTS.get(
+            topo_zone,
+            DEFAULT_ZONE_NEGATIVE_PROMPTS[
+                TopologicalZoneType.CENTRAL_BACKDROP.value
+            ],
         )
 
         (
@@ -1583,10 +1960,7 @@ def _sanitize_and_enrich_plan(
         contract["anchor_landmark_id"] = (
             contract.get("anchor_landmark_id") or primary_anchor_id
         )
-        contract["relative_topology_relation"] = (
-            contract.get("relative_topology_relation")
-            or f"{change_op}_RELATIVE_TO_{primary_anchor_id.upper()}"
-        )
+        contract["relative_topology_relation"] = f"{change_op}_{topo_zone}"
         contract["evidence_ref_id"] = evidence_ref_id
         contract["uncertainty_flag"] = bool(
             contract.get("uncertainty_flag", False) or is_proxy_mode
@@ -1615,97 +1989,108 @@ def _sanitize_and_enrich_plan(
             or contract["confidence"] < HUMAN_CONFIRM_CONFIDENCE_THRESHOLD
         )
 
-        if not contract.get("region_id"):
-            contract["region_id"] = f"reg_{topo_zone.lower()}_{idx}"
         sanitized_contracts.append(contract)
 
-    required_zones: List[str] = [
-        TopologicalZoneType.SKY_CANVAS.value,
-        TopologicalZoneType.LEFT_FACADE.value,
-        TopologicalZoneType.CENTRAL_BACKDROP.value,
-        TopologicalZoneType.RIGHT_FACADE.value,
-    ]
-    if is_waterfront_lock_mode:
+    card_zones = list(evidence_card.get("operator_mapping_rules", {}).keys())
+    required_zones: List[str] = (
+        card_zones if card_zones else list(DEFAULT_STREET_FIVE_ZONES)
+    )
+    if (
+        is_waterfront_lock_mode
+        and TopologicalZoneType.LOCKED_RIDGELINE.value not in required_zones
+    ):
         required_zones.append(TopologicalZoneType.LOCKED_RIDGELINE.value)
-    if TopologicalZoneType.WATER_AND_DOCKYARD.value not in seen_zones:
-        required_zones.append(TopologicalZoneType.STREET_CORRIDOR.value)
 
     for req_z in required_zones:
-        if req_z not in seen_zones:
-            (
-                c_op,
-                c_sub,
-                c_act,
-                c_mask,
-                c_ctrl,
-                c_post,
-            ) = _derive_operator_and_substrate(
+        if req_z in seen_zones:
+            continue
+        if (
+            req_z == TopologicalZoneType.STREET_CORRIDOR.value
+            and TopologicalZoneType.WATER_AND_DOCKYARD.value in seen_zones
+        ):
+            continue
+        if (
+            req_z == TopologicalZoneType.WATER_AND_DOCKYARD.value
+            and TopologicalZoneType.STREET_CORRIDOR.value in seen_zones
+        ):
+            continue
+        seen_zones.add(req_z)
+
+        (
+            c_op,
+            c_sub,
+            c_act,
+            c_mask,
+            c_ctrl,
+            c_post,
+        ) = _derive_operator_and_substrate(
+            topo_zone=req_z,
+            raw_operator=None,
+            vertical_policy=vertical_policy,
+            backdrop_policy=backdrop_policy,
+            evidence_card=evidence_card,
+        )
+        auto_contract: Dict[str, Any] = {
+            "region_id": f"reg_{req_z.lower()}",
+            "layer_index": CANONICAL_ZONE_LAYER_INDEX.get(
+                req_z, LAYER_INDEX_MESO_STRUCTURE
+            ),
+            "topological_zone": req_z,
+            "change_operator": c_op,
+            "target_substrate": c_sub,
+            "anchor_landmark_id": primary_anchor_id,
+            "relative_topology_relation": f"{c_op}_{req_z}",
+            "evidence_ref_id": evidence_ref_id,
+            "uncertainty_flag": is_proxy_mode,
+            "uncertainty_reason": (
+                "SPATIAL_TEMPORAL_NEIGHBOR_PROXY"
+                if is_proxy_mode
+                else "VERIFIED_BY_ARCHIVE_CARD"
+            ),
+            "semantic_class": CANONICAL_ZONE_SEMANTIC_CLASS.get(
+                req_z, req_z.lower()
+            ),
+            "action_type": c_act,
+            "historical_evidence_source": evidence_card.get(
+                "archive_source_title", ""
+            ),
+            "regional_positive_prompt": _build_zone_positive_prompt(
                 topo_zone=req_z,
-                raw_operator=None,
-                vertical_policy=vertical_policy,
-                backdrop_policy=backdrop_policy,
                 evidence_card=evidence_card,
-            )
-            auto_contract: Dict[str, Any] = {
-                "region_id": f"reg_{req_z.lower()}_auto",
-                "layer_index": (
-                    LAYER_INDEX_MACRO_BACKDROP
-                    if req_z
-                    in (
-                        TopologicalZoneType.SKY_CANVAS.value,
-                        TopologicalZoneType.LOCKED_RIDGELINE.value,
-                    )
-                    else LAYER_INDEX_MESO_STRUCTURE
-                ),
-                "topological_zone": req_z,
-                "change_operator": c_op,
-                "target_substrate": c_sub,
-                "anchor_landmark_id": primary_anchor_id,
-                "relative_topology_relation": f"{c_op}_{req_z}",
-                "evidence_ref_id": evidence_ref_id,
-                "uncertainty_flag": is_proxy_mode,
-                "uncertainty_reason": (
-                    "SPATIAL_TEMPORAL_NEIGHBOR_PROXY"
-                    if is_proxy_mode
-                    else "VERIFIED_BY_ARCHIVE_CARD"
-                ),
-                "semantic_class": req_z.lower(),
-                "action_type": c_act,
-                "historical_evidence_source": evidence_card.get(
-                    "archive_source_title", ""
-                ),
-                "regional_positive_prompt": _strip_haze_and_degrading_terms(
-                    evidence_card.get("verified_street_features", "")
-                    if req_z == TopologicalZoneType.STREET_CORRIDOR.value
-                    else evidence_card.get("verified_architectural_features", ""),
-                    enforce_daylight=input_is_daylight,
-                ),
-                "regional_negative_prompt": "modern skyscrapers, LED screens, modern clothing, smartphones, monochrome, black and white, night scene",
-                "confidence": DEFAULT_CONTRACT_CONFIDENCE,
-                "requires_human_confirmation": is_proxy_mode,
+                input_is_daylight=input_is_daylight,
+            ),
+            "regional_negative_prompt": DEFAULT_ZONE_NEGATIVE_PROMPTS.get(
+                req_z,
+                DEFAULT_ZONE_NEGATIVE_PROMPTS[
+                    TopologicalZoneType.CENTRAL_BACKDROP.value
+                ],
+            ),
+            "confidence": DEFAULT_CONTRACT_CONFIDENCE,
+            "requires_human_confirmation": is_proxy_mode,
+            "inpaint_mask_mode": c_mask,
+            "control_representation": c_ctrl,
+            "post_composite_rule": c_post,
+            "generator_inputs": {
                 "inpaint_mask_mode": c_mask,
-                "control_representation": c_ctrl,
+                "control_representations": [c_ctrl],
                 "post_composite_rule": c_post,
-                "generator_inputs": {
-                    "inpaint_mask_mode": c_mask,
-                    "control_representations": [c_ctrl],
-                    "post_composite_rule": c_post,
-                },
-            }
-            auto_poly = _build_perspective_aligned_polygon(
-                topo_zone=req_z,
-                vertical_policy=vertical_policy,
-                enforce_sky_truncation=enforce_sky_truncation,
-                sky_cutoff_y=sky_cutoff_y_ratio,
-                vp_x=vp_x,
-                vp_y=vp_y,
-                box_ratios=_sanitize_box_ratios(
-                    RATIO_MIN, RATIO_MIN, RATIO_MAX, RATIO_MAX
-                ),
-                has_locked_ridgeline=is_waterfront_lock_mode,
-            )
-            _apply_polygon_and_sync_fields(auto_contract, auto_poly)
-            sanitized_contracts.append(auto_contract)
+            },
+        }
+        auto_poly = _build_perspective_aligned_polygon(
+            topo_zone=req_z,
+            vertical_policy=vertical_policy,
+            enforce_sky_truncation=enforce_sky_truncation,
+            sky_cutoff_y=sky_cutoff_y_ratio,
+            vp_x=vp_x,
+            vp_y=vp_y,
+            road_top_y=road_top_y_ratio,
+            box_ratios=_sanitize_box_ratios(
+                RATIO_MIN, RATIO_MIN, RATIO_MAX, RATIO_MAX
+            ),
+            has_locked_ridgeline=is_waterfront_lock_mode,
+        )
+        _apply_polygon_and_sync_fields(auto_contract, auto_poly)
+        sanitized_contracts.append(auto_contract)
 
     sanitized_contracts.sort(key=lambda c: c["layer_index"])
     plan_dict["region_contracts"] = sanitized_contracts
@@ -1750,11 +2135,15 @@ async def _call_gemini_with_fallback(
         candidate_models = list(FALLBACK_GEMINI_MODELS)
 
     if prefer_strong_auditor:
-        candidate_models.sort(key=lambda m: (1 if "lite" in m else 0))
+        candidate_models.sort(
+            key=lambda m: (
+                MODEL_PRIORITY_LITE if "lite" in m else MODEL_PRIORITY_PRIMARY
+            )
+        )
     elif ACTIVE_MODEL and ACTIVE_MODEL not in DEAD_MODELS_BLACKLIST:
         if ACTIVE_MODEL in candidate_models:
             candidate_models.remove(ACTIVE_MODEL)
-        candidate_models.insert(0, ACTIVE_MODEL)
+        candidate_models.insert(FIRST_ITEM_INDEX, ACTIVE_MODEL)
 
     last_error = None
     for model_name in candidate_models:
@@ -1830,10 +2219,23 @@ async def plan_historical_reconstruction(
         else "Preserve the ambient lighting time-of-day of the user's input photo."
     )
 
+    required_zones_list = list(
+        evidence_card.get("operator_mapping_rules", {}).keys()
+    ) or list(DEFAULT_STREET_FIVE_ZONES)
+
+    arch_feat, vehicle_feat, pedestrian_feat, _ = (
+        _extract_structured_entity_features(evidence_card, input_is_daylight)
+    )
+
     system_instruction = f"""You are the Chief Historical Geomorphic Reconstruction Planner for a commercial Time Machine App.
 Target Era: {year}. Target Location: {location}.
 {mono_notice}
 {daylight_notice}
+
+MANDATORY REGION CONTRACT SCHEMA INTEGRITY RULES:
+1. You MUST emit exactly ONE `RegionContractSchema` entry for EACH of these required topological zones: {json.dumps(required_zones_list)}.
+2. For every entry, `region_id`, `topological_zone`, `semantic_class`, and `relative_topology_relation` MUST strictly match each other (NEVER label a building facade as `STREET_CORRIDOR`, and NEVER label a street as a facade).
+3. Accurately estimate `vanishing_point_x_ratio` and `vanishing_point_y_ratio` at the true perspective vanishing point of the modern input street/harbour view.
 
 VERIFIED HISTORICAL EVIDENCE CARD TO ENFORCE:
 - Evidence Ref ID: {evidence_card['evidence_ref_id']} ({evidence_card['grounding_mode']})
@@ -1841,12 +2243,13 @@ VERIFIED HISTORICAL EVIDENCE CARD TO ENFORCE:
 - Max Historical Building Stories Allowed: {evidence_card['max_historical_stories']} stories
 - Verified Color Palette: {evidence_card.get('verified_color_palette_prompt', '')}
 - Required 4-Operator Mapping (`change_operator`): {json.dumps(evidence_card['operator_mapping_rules'])}
-- Verified Architectural Typology: {evidence_card['verified_architectural_features']}
-- Verified Street, Vehicles & Pedestrian Attire Features: {evidence_card['verified_street_features']}"""
+- Verified Architectural Typology: {arch_feat}
+- Verified Vehicles & Transport/Harbour Craft: {vehicle_feat}
+- Verified Pedestrians & Period Attire: {pedestrian_feat}"""
 
     prompt = (
-        f"Formulate the v10.5 Cross-Era Scene Change Graph for {location} in {year} "
-        f"strictly grounded in Evidence ID {evidence_card['evidence_ref_id']}."
+        f"Formulate the {PIPELINE_VERSION_TAG} Cross-Era Scene Change Graph for {location} in {year} "
+        f"strictly grounded in Evidence ID {evidence_card['evidence_ref_id']} with all {len(required_zones_list)} required region contracts."
     )
     contents_list.append(prompt)
 
@@ -1856,7 +2259,7 @@ VERIFIED HISTORICAL EVIDENCE CARD TO ENFORCE:
         response_schema=ReconstructionPlanResponse,
         temperature=VLM_PLANNER_TEMPERATURE,
         task_label="Stage1-Planner",
-        prefer_strong_auditor=False,
+        prefer_strong_auditor=True,
     )
 
     if not plan_dict:
@@ -1906,18 +2309,32 @@ VERIFIED HISTORICAL EVIDENCE CARD TO ENFORCE:
 
 
 # ==============================================================================
-# 8. 核心接口二：Stage 4 三圖對照盲測取證 + 無連坐分區核驗 + 歷史參考實證記錄
+# 8. 核心接口二：Stage 4 全地貌三圖對照盲測取證 + 嚴格寫實度與分側屋頂包絡核驗
 # ==============================================================================
 def _sanitize_evidence_bbox_1000(raw_xyxy: Any) -> List[int]:
-    if not isinstance(raw_xyxy, list) or len(raw_xyxy) < 4:
-        return [0, 0, LEGACY_COORD_SCALE, LEGACY_COORD_SCALE]
-    box = _sanitize_box_ratios(raw_xyxy[0], raw_xyxy[1], raw_xyxy[2], raw_xyxy[3])
+    if not isinstance(raw_xyxy, list) or len(raw_xyxy) < MIN_BBOX_COORDS:
+        return [ZERO_COUNT, ZERO_COUNT, LEGACY_COORD_SCALE, LEGACY_COORD_SCALE]
+    x_min, y_min, x_max, y_max = raw_xyxy[:MIN_BBOX_COORDS]
+    box = _sanitize_box_ratios(x_min, y_min, x_max, y_max)
     return [
         int(round(box["x_min_ratio"] * LEGACY_COORD_SCALE)),
         int(round(box["y_min_ratio"] * LEGACY_COORD_SCALE)),
         int(round(box["x_max_ratio"] * LEGACY_COORD_SCALE)),
         int(round(box["y_max_ratio"] * LEGACY_COORD_SCALE)),
     ]
+
+
+def _extract_expected_zones_from_plan(
+    plan_data: Optional[Dict[str, Any]],
+) -> List[str]:
+    zones: List[str] = []
+    if isinstance(plan_data, dict):
+        for contract in plan_data.get("region_contracts", []):
+            if isinstance(contract, dict):
+                z_name = str(contract.get("topological_zone", "")).strip().upper()
+                if z_name and z_name not in zones:
+                    zones.append(z_name)
+    return zones if zones else list(DEFAULT_STREET_FIVE_ZONES)
 
 
 async def verify_reconstruction_dual_track(
@@ -1951,7 +2368,7 @@ async def verify_reconstruction_dual_track(
         contents_list.append(ref_part)
         contents_list.append(gen_part)
         image_role_desc = (
-            "IMAGE 1 = Modern Input Photo (for road width and perspective alignment).\n"
+            "IMAGE 1 = Modern Input Photo (for road width, foreground crosswalk crowds, and perspective alignment).\n"
             "IMAGE 2 = Authentic Historical Reference Photo from Archive (ground truth for era architecture, stories, signage, vehicles, and pedestrian attire).\n"
             "IMAGE 3 = Candidate Generated Image to audit."
         )
@@ -1959,7 +2376,7 @@ async def verify_reconstruction_dual_track(
     else:
         contents_list.append(gen_part)
         image_role_desc = (
-            "IMAGE 1 = Modern Input Photo (for road width and perspective alignment).\n"
+            "IMAGE 1 = Modern Input Photo (for road width, foreground crosswalk crowds, and perspective alignment).\n"
             "IMAGE 2 = Candidate Generated Image to audit."
         )
         candidate_label = "Image 2"
@@ -1967,7 +2384,7 @@ async def verify_reconstruction_dual_track(
     policy_matrix = (plan_data or {}).get("policy_matrix", {})
     geo_profile = (plan_data or {}).get("geography_profile", {})
     plan_id = (plan_data or {}).get(
-        "plan_id", f"AUDIT_{uuid.uuid4().hex[:6].upper()}"
+        "plan_id", f"AUDIT_{uuid.uuid4().hex[:AUDIT_ID_HEX_LEN].upper()}"
     )
     evidence_ref_id = (plan_data or {}).get("evidence_ref_id", "EVID_DEFAULT_01")
     allowed_max_stories = int(
@@ -1977,6 +2394,11 @@ async def verify_reconstruction_dual_track(
     )
     input_is_daylight = bool((plan_data or {}).get("input_is_daylight", True))
 
+    vp_x = float(
+        geo_profile.get("vanishing_point_x_ratio", DEFAULT_VANISHING_POINT_X)
+    )
+    corridor_xl, corridor_xr = compute_corridor_x_bounds(vp_x)
+
     target_max_height = float(
         geo_profile.get(
             "max_architecture_height_ratio", DEFAULT_HISTORICAL_CEILING_RATIO
@@ -1985,11 +2407,22 @@ async def verify_reconstruction_dual_track(
     outer_wing_max_height = float(
         geo_profile.get(
             "outer_wing_max_height_ratio",
-            round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, 4),
+            round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, RATIO_ROUND_DIGITS),
         )
     )
     target_min_sky = float(
         geo_profile.get("min_sky_visibility_ratio", MIN_SKY_VISIBILITY_RATIO)
+    )
+
+    expected_zones = _extract_expected_zones_from_plan(plan_data)
+    foreground_zone = (
+        TopologicalZoneType.STREET_CORRIDOR.value
+        if TopologicalZoneType.STREET_CORRIDOR.value in expected_zones
+        else (
+            TopologicalZoneType.WATER_AND_DOCKYARD.value
+            if TopologicalZoneType.WATER_AND_DOCKYARD.value in expected_zones
+            else expected_zones[LAST_ITEM_INDEX]
+        )
     )
 
     system_instruction = f"""You are a Strict Tri-Modal Forensic Visual Auditor for a Historical Time Machine App.
@@ -1997,22 +2430,22 @@ Target Historical Era & Location to verify: {location} in {year} (Evidence Ref: 
 {image_role_desc}
 
 CRITICAL BLIND FORENSIC RULES:
-1. FULL-COLOR, DAYLIGHT & PHOTOREALISM CHECK (`visual_evidence_inventory`):
-   - Inspect {candidate_label} carefully. Set `is_full_color_not_monochrome = false` if {candidate_label} is black-and-white, greyscale, or monochromatic!
+1. FULL-COLOR, DAYLIGHT & STRICT OPTICAL PHOTOREALISM CHECK (`visual_evidence_inventory`):
+   - Inspect {candidate_label} carefully. Set `is_full_color_not_monochrome = false` ONLY IF {candidate_label} is truly black-and-white, greyscale, or monochromatic (do NOT mark vibrant multi-colored warm images as monochrome).
    - Set `daylight_illumination_preserved = false` if IMAGE 1 is daytime but {candidate_label} was turned into a dark night/dusk scene!
-   - If {candidate_label} looks like a cartoon, vector illustration, vintage poster, or has artificial flat digital color blocks, set `is_photorealistic_documentary_photo = false`!
-2. EXACT BBOX, STORY COUNT, VEHICLES & PEDESTRIANS CHECK (`visual_evidence_inventory`):
+   - STRICT PHOTOREALISM VETO: If {candidate_label} exhibits cartoon/illustrative shading, painterly smoothing, 3D video game graphics, large untextured flat solid-color barrier walls or panels, smooth plastic-like artificial asphalt, or cartoonish flat billboard blocks, you MUST set `is_photorealistic_documentary_photo = false` and set `media_style_classification` to `CARTOON_OR_ILLUSTRATION` or `VIDEO_GAME_3D_RENDER`!
+2. EXACT BBOX, STORY COUNT, VEHICLE STRUCTURAL INTEGRITY & FOREGROUND CROWD CHECK (`visual_evidence_inventory`):
    - Measure `tallest_building_bbox_xyxy` `[x_min, y_min, x_max, y_max]` (0.0 to 1.0) and `estimated_max_building_stories` of the tallest building in {candidate_label}.
-   - Set `vehicles_structurally_realistic_and_on_lanes = false` if modern 2000s/2020s vehicles (e.g., Ford Crown Victoria taxi, modern LED bus/tram) remain unrewritten or if vehicles are deformed.
-   - Set `pedestrians_attire_and_appearance_authentic = false` if pedestrians wear modern 21st-century clothing/backpacks or look like distorted/abstract ghost figures!
-3. ZONE-BY-ZONE INDEPENDENT VERDICT (`zone_audits`):
-   - Evaluate all 5 zones (`SKY_CANVAS`, `LEFT_FACADE`, `CENTRAL_BACKDROP`, `RIGHT_FACADE`, `STREET_CORRIDOR`) in {candidate_label} independently against the Historical Reference and Evidence Card.
-   - Flag any zone as `zone_passed = false` if it merely copied modern elements from IMAGE 1 without genuine historical transformation."""
+   - Set `vehicles_structurally_realistic_and_on_lanes = false` if modern 2000s/2020s vehicles remain unrewritten, if expected iconic transit vehicles (trams, buses, taxicabs) are missing on a busy main avenue, if vehicles are deformed/toy-like, if ANY vehicles are conjoined/fused/merged/double-bodied, OR if an oversized blurry foreground car roof/hood obstructs a major corner of the roadway.
+   - Set `pedestrians_attire_and_appearance_authentic = false` if pedestrians wear modern 21st-century clothing/backpacks, look like distorted/abstract ghost figures, OR if IMAGE 1 clearly has a bustling foreground pedestrian crosswalk/sidewalk crowd that vanished or was wiped out in {candidate_label}!
+3. ALL-TERRAIN ZONE-BY-ZONE INDEPENDENT VERDICT (`zone_audits`):
+   - Evaluate ALL {len(expected_zones)} active zones ({', '.join(expected_zones)}) in {candidate_label} independently against the Historical Reference and Evidence Card.
+   - Having abundant open sky does NOT mean building heights are compliant: audit each flanking facade (`LEFT_FACADE`, `RIGHT_FACADE`, `CENTRAL_BACKDROP`) independently for height envelope, authentic storefronts, and signage without wrongly failing a clean `SKY_CANVAS`."""
 
     prompt = (
         f"Perform a strict forensic visual audit on {candidate_label} (Candidate for {location} in {year}) "
         f"using {'Tri-Image comparison (Modern + Historical Reference + Candidate)' if has_ref_image else 'Dual-Image comparison'}. "
-        f"Output strict DualTrackQAResponse JSON."
+        f"Output strict DualTrackQAResponse JSON covering all {len(expected_zones)} zones."
     )
     contents_list.append(prompt)
 
@@ -2029,15 +2462,19 @@ CRITICAL BLIND FORENSIC RULES:
         return {
             "pass": False,
             "qa_compliance_score": RATIO_MIN,
-            "passing_zone_count": 0,
+            "passing_zone_count": ZERO_COUNT,
+            "total_zone_count": len(expected_zones),
             "pass_scene_identity": False,
             "is_photorealistic": False,
             "daylight_ok": False,
             "vehicles_realistic": False,
             "pedestrians_authentic": False,
             "historical_reference_applied": historical_reference_applied,
+            "measured_hsv_saturation": _measure_mean_hsv_saturation(
+                generated_image_bytes
+            ),
             "measured_building_height_ratio": DEFAULT_FALLBACK_HEIGHT_RATIO,
-            "estimated_max_building_stories": 0,
+            "estimated_max_building_stories": ZERO_COUNT,
             "has_valid_global_foundation": False,
             "zone_verification_map": {},
             "reason": "Tri-Modal QA 服務無法取得有效回應",
@@ -2048,6 +2485,8 @@ CRITICAL BLIND FORENSIC RULES:
             "failed_topological_zones": [],
             "raw_semantic_data": plan_data or {},
         }
+
+    qa_dict["schema_version"] = QA_SCHEMA_VERSION
 
     inv = qa_dict.get("visual_evidence_inventory", {})
     s_id = qa_dict.get("scene_identity_audit", {})
@@ -2061,7 +2500,25 @@ CRITICAL BLIND FORENSIC RULES:
             MediaStyleClassification.AUTHENTIC_PHOTOGRAPH.value,
         )
     ).upper()
-    is_full_color = bool(inv.get("is_full_color_not_monochrome", True))
+
+    measured_gen_saturation = _measure_mean_hsv_saturation(
+        generated_image_bytes
+    )
+    vlm_reported_full_color = bool(inv.get("is_full_color_not_monochrome", True))
+    if measured_gen_saturation is not None:
+        is_full_color = (
+            measured_gen_saturation >= MONOCHROME_SATURATION_THRESHOLD
+        )
+        if is_full_color != vlm_reported_full_color:
+            logger.info(
+                f"🎨 [客觀色彩空間校準] VLM 主觀回報全彩={vlm_reported_full_color}，"
+                f"但實測 HSV 平均飽和度={measured_gen_saturation:.1f} (門檻={MONOCHROME_SATURATION_THRESHOLD})，"
+                f"改採客觀物理量測 is_full_color={is_full_color}。"
+            )
+    else:
+        is_full_color = vlm_reported_full_color
+    inv["is_full_color_not_monochrome"] = is_full_color
+
     daylight_ok = (
         bool(inv.get("daylight_illumination_preserved", True))
         if input_is_daylight
@@ -2082,24 +2539,16 @@ CRITICAL BLIND FORENSIC RULES:
         inv.get("estimated_max_building_stories", DEFAULT_ESTIMATED_STORIES)
     )
 
-    tallest_b_xyxy = inv.get(
-        "tallest_building_bbox_xyxy", list(DEFAULT_TALLEST_BUILDING_BBOX)
+    raw_tallest = inv.get("tallest_building_bbox_xyxy")
+    if isinstance(raw_tallest, list) and len(raw_tallest) >= MIN_BBOX_COORDS:
+        tb_x1, tb_y1, tb_x2, tb_y2 = raw_tallest[:MIN_BBOX_COORDS]
+    else:
+        tb_x1, tb_y1, tb_x2, tb_y2 = DEFAULT_TALLEST_BUILDING_BBOX
+    tallest_b_box = _sanitize_box_ratios(tb_x1, tb_y1, tb_x2, tb_y2)
+
+    bbox_derived_height = round(
+        RATIO_MAX - tallest_b_box["y_min_ratio"], RATIO_ROUND_DIGITS
     )
-    tallest_b_box = _sanitize_box_ratios(
-        tallest_b_xyxy[0]
-        if len(tallest_b_xyxy) > 0
-        else DEFAULT_TALLEST_BUILDING_BBOX[0],
-        tallest_b_xyxy[1]
-        if len(tallest_b_xyxy) > 1
-        else DEFAULT_TALLEST_BUILDING_BBOX[1],
-        tallest_b_xyxy[2]
-        if len(tallest_b_xyxy) > 2
-        else DEFAULT_TALLEST_BUILDING_BBOX[2],
-        tallest_b_xyxy[3]
-        if len(tallest_b_xyxy) > 3
-        else DEFAULT_TALLEST_BUILDING_BBOX[3],
-    )
-    bbox_derived_height = round(RATIO_MAX - tallest_b_box["y_min_ratio"], 4)
     reported_height = _normalize_ratio(
         t1.get("measured_building_height_ratio", bbox_derived_height),
         bbox_derived_height,
@@ -2107,21 +2556,20 @@ CRITICAL BLIND FORENSIC RULES:
     measured_height = max(bbox_derived_height, reported_height)
     t1["measured_building_height_ratio"] = measured_height
 
-    bbox_center_x = 0.5 * (
+    bbox_center_x = MIDPOINT_FACTOR * (
         tallest_b_box["x_min_ratio"] + tallest_b_box["x_max_ratio"]
     )
     is_outer_perspective_wing = (
-        bbox_center_x < PERSPECTIVE_INNER_CORRIDOR_X_LEFT
-        or bbox_center_x > PERSPECTIVE_INNER_CORRIDOR_X_RIGHT
+        bbox_center_x < corridor_xl or bbox_center_x > corridor_xr
     )
     effective_allowed_height = (
         outer_wing_max_height
         if is_outer_perspective_wing
         else target_max_height
     )
-    if bbox_center_x < PERSPECTIVE_INNER_CORRIDOR_X_LEFT:
+    if bbox_center_x < corridor_xl:
         tallest_building_zone = TopologicalZoneType.LEFT_FACADE.value
-    elif bbox_center_x > PERSPECTIVE_INNER_CORRIDOR_X_RIGHT:
+    elif bbox_center_x > corridor_xr:
         tallest_building_zone = TopologicalZoneType.RIGHT_FACADE.value
     else:
         tallest_building_zone = TopologicalZoneType.CENTRAL_BACKDROP.value
@@ -2131,23 +2579,24 @@ CRITICAL BLIND FORENSIC RULES:
     )
 
     zone_verification_map: Dict[str, bool] = {
-        TopologicalZoneType.SKY_CANVAS.value: True,
-        TopologicalZoneType.LEFT_FACADE.value: True,
-        TopologicalZoneType.CENTRAL_BACKDROP.value: True,
-        TopologicalZoneType.RIGHT_FACADE.value: True,
-        TopologicalZoneType.STREET_CORRIDOR.value: True,
+        z_name: True for z_name in expected_zones
     }
-    failed_zones: List[str] = list(qa_dict.get("failed_topological_zones", []))
+    failed_zones: List[str] = [
+        fz
+        for fz in qa_dict.get("failed_topological_zones", [])
+        if fz in zone_verification_map
+    ]
 
     for z_item in zone_audits:
         if isinstance(z_item, dict):
             z_name = _normalize_topological_zone(
                 z_item.get("topological_zone"), ""
             )
-            z_pass = bool(z_item.get("zone_passed", False))
-            zone_verification_map[z_name] = z_pass
-            if not z_pass and z_name not in failed_zones:
-                failed_zones.append(z_name)
+            if z_name in zone_verification_map:
+                z_pass = bool(z_item.get("zone_passed", False))
+                zone_verification_map[z_name] = z_pass
+                if not z_pass and z_name not in failed_zones:
+                    failed_zones.append(z_name)
 
     backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
     vertical_policy = policy_matrix.get("vertical_mass_policy", "")
@@ -2160,8 +2609,13 @@ CRITICAL BLIND FORENSIC RULES:
 
     if not is_full_color:
         t1["render_integrity_and_color_valid"] = False
+        sat_str = (
+            f"{measured_gen_saturation:.1f}"
+            if measured_gen_saturation is not None
+            else "N/A"
+        )
         override_reasons.append(
-            "[色彩空間一票否決] 畫面退化為黑白或灰階單色調，違反全彩懷舊照片要求"
+            f"[色彩空間一票否決] 實測 HSV 平均飽和度={sat_str} 低於門檻 ({MONOCHROME_SATURATION_THRESHOLD})，畫面退化為黑白或灰階單色調"
         )
 
     if not daylight_ok:
@@ -2173,57 +2627,59 @@ CRITICAL BLIND FORENSIC RULES:
     if not is_photorealistic:
         t1["render_integrity_and_color_valid"] = False
         override_reasons.append(
-            f"[寫實度一票否決] 畫面呈現非寫實照片風格或含人工色塊遮罩 (檢測分類={media_style}, 全彩={is_full_color})"
+            f"[寫實度一票否決] 畫面呈現非寫實照片風格、扁平純色牆或塑膠質感 (檢測分類={media_style}, 客觀全彩={is_full_color})"
         )
         for z_k in (
             TopologicalZoneType.LEFT_FACADE.value,
             TopologicalZoneType.RIGHT_FACADE.value,
-            TopologicalZoneType.STREET_CORRIDOR.value,
+            foreground_zone,
         ):
-            zone_verification_map[z_k] = False
-            if z_k not in failed_zones:
-                failed_zones.append(z_k)
+            if z_k in zone_verification_map:
+                zone_verification_map[z_k] = False
+                if z_k not in failed_zones:
+                    failed_zones.append(z_k)
 
     if (
         clarity_score is not None
         and float(clarity_score) < MIN_PASSING_CLARITY_SCORE
     ):
         t1["render_integrity_and_color_valid"] = False
-        zone_verification_map[TopologicalZoneType.STREET_CORRIDOR.value] = False
-        if TopologicalZoneType.STREET_CORRIDOR.value not in failed_zones:
-            failed_zones.insert(0, TopologicalZoneType.STREET_CORRIDOR.value)
+        zone_verification_map[foreground_zone] = False
+        if foreground_zone not in failed_zones:
+            failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
         override_reasons.append(
             f"[清晰度硬門檻攔截] 實測非天空區清晰度 ({clarity_score:.1f}) 低於最低寫實門檻 ({MIN_PASSING_CLARITY_SCORE})"
         )
 
     if not vehicles_realistic:
         t2["signage_and_vehicles_valid"] = False
-        zone_verification_map[TopologicalZoneType.STREET_CORRIDOR.value] = False
-        if TopologicalZoneType.STREET_CORRIDOR.value not in failed_zones:
-            failed_zones.insert(0, TopologicalZoneType.STREET_CORRIDOR.value)
+        zone_verification_map[foreground_zone] = False
+        if foreground_zone not in failed_zones:
+            failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
         override_reasons.append(
-            "[車輛結構與年代攔截] 車輛或電車仍為現代車款、無軌懸浮或比例畸變"
+            "[車輛結構與融合畸變攔截] 缺乏時代標誌載具、車輛仍為現代車款、雙車體融合粘連或存在失焦巨型車體遮擋"
         )
 
     if not pedestrians_authentic:
         t2["signage_and_vehicles_valid"] = False
-        zone_verification_map[TopologicalZoneType.STREET_CORRIDOR.value] = False
-        if TopologicalZoneType.STREET_CORRIDOR.value not in failed_zones:
-            failed_zones.insert(0, TopologicalZoneType.STREET_CORRIDOR.value)
+        zone_verification_map[foreground_zone] = False
+        if foreground_zone not in failed_zones:
+            failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
         override_reasons.append(
-            "[行人衣著與形態攔截] 行人仍穿著現代服飾或人物形態模糊抽象"
+            "[行人衣著與前景人群攔截] 行人穿著現代服飾、形態畸變或原圖前景斑馬線人群蒸發"
         )
 
-    # 防輪迴黑名單 #10：解除跨分區連坐否決 —— 僅標記實際超高建築所屬分區，絕不連坐抹殺已合格之 SKY_CANVAS！
+    # 嚴格遵守黑名單 #10：僅標記實際超高建築所屬分區，絕不連坐抹殺已合格之 SKY_CANVAS
     if enforce_low_rise_truncation:
         if estimated_stories > allowed_max_stories or measured_height > (
             effective_allowed_height + HEIGHT_ENVELOPE_TOLERANCE
         ):
             t1["envelope_and_sky_compliant"] = False
             t2["architectural_typology_verified"] = False
-            zone_verification_map[tallest_building_zone] = False
-            if tallest_building_zone not in failed_zones:
-                failed_zones.insert(0, tallest_building_zone)
+            if tallest_building_zone in zone_verification_map:
+                zone_verification_map[tallest_building_zone] = False
+                if tallest_building_zone not in failed_zones:
+                    failed_zones.insert(FIRST_ITEM_INDEX, tallest_building_zone)
             override_reasons.append(
                 f"[樓層與透視包絡攔截] {tallest_building_zone} 出現約 {estimated_stories} 層高樓 "
                 f"(高度佔比={measured_height:.2f})，超出低層證據卡上限 ({allowed_max_stories} 層 / 允許佔比<={effective_allowed_height:.2f})"
@@ -2231,50 +2687,86 @@ CRITICAL BLIND FORENSIC RULES:
 
         if measured_sky < target_min_sky:
             t1["envelope_and_sky_compliant"] = False
-            zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = False
-            if TopologicalZoneType.SKY_CANVAS.value not in failed_zones:
-                failed_zones.insert(0, TopologicalZoneType.SKY_CANVAS.value)
+            if TopologicalZoneType.SKY_CANVAS.value in zone_verification_map:
+                zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = (
+                    False
+                )
+                if TopologicalZoneType.SKY_CANVAS.value not in failed_zones:
+                    failed_zones.insert(
+                        FIRST_ITEM_INDEX, TopologicalZoneType.SKY_CANVAS.value
+                    )
             override_reasons.append(
                 f"[P2 天際線不變量攔截] 實測天空可見度 ({measured_sky:.2f}) 低於要求 ({target_min_sky:.2f})"
             )
     else:
         t1["envelope_and_sky_compliant"] = True
-        zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = True
-        if TopologicalZoneType.SKY_CANVAS.value in failed_zones:
-            failed_zones.remove(TopologicalZoneType.SKY_CANVAS.value)
+        if TopologicalZoneType.SKY_CANVAS.value in zone_verification_map:
+            zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = True
+            if TopologicalZoneType.SKY_CANVAS.value in failed_zones:
+                failed_zones.remove(TopologicalZoneType.SKY_CANVAS.value)
 
     modern_artifacts = t1.get("modern_artifacts_detected", [])
     if modern_artifacts:
         t1["render_integrity_and_color_valid"] = False
-        zone_verification_map[TopologicalZoneType.LEFT_FACADE.value] = False
-        if TopologicalZoneType.LEFT_FACADE.value not in failed_zones:
-            failed_zones.append(TopologicalZoneType.LEFT_FACADE.value)
         override_reasons.append(
             f"[現代殘留攔截] 發現未清除現代元素: {', '.join(modern_artifacts)}"
         )
 
     haze_washout = False
     if isinstance(cv_compliance, dict):
-        if enforce_low_rise_truncation and not bool(
-            cv_compliance.get("cv_sky_compliant", True)
-        ):
-            t1["envelope_and_sky_compliant"] = False
-            zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = False
-            if TopologicalZoneType.SKY_CANVAS.value not in failed_zones:
-                failed_zones.insert(0, TopologicalZoneType.SKY_CANVAS.value)
-            override_reasons.append(
-                "[CV 物理攔截] 頂部天際區殘留過多建築結構邊緣，違反 RELEASE_UPPER_SKY"
+        # 整合「天空很多不等於樓高合格」：嚴格分離 cv_sky_openness_pass 與 cv_rooftop_envelope_pass (不連坐 SKY_CANVAS)
+        cv_sky_openness_pass = bool(
+            cv_compliance.get(
+                "cv_sky_openness_pass",
+                cv_compliance.get(
+                    "cv_upper_edge_residual_pass",
+                    cv_compliance.get("cv_sky_compliant", True),
+                ),
             )
+        )
+        cv_rooftop_envelope_pass = bool(
+            cv_compliance.get("cv_rooftop_envelope_pass", True)
+        )
+        cv_envelope_breached_zones = list(
+            cv_compliance.get("cv_envelope_breached_zones", [])
+        )
+
+        if enforce_low_rise_truncation and not cv_sky_openness_pass:
+            t1["envelope_and_sky_compliant"] = False
+            if TopologicalZoneType.SKY_CANVAS.value in zone_verification_map:
+                zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = (
+                    False
+                )
+                if TopologicalZoneType.SKY_CANVAS.value not in failed_zones:
+                    failed_zones.insert(
+                        FIRST_ITEM_INDEX, TopologicalZoneType.SKY_CANVAS.value
+                    )
+            override_reasons.append(
+                "[CV 天空開闊度攔截] 全幅 SKY_CANVAS 淨空區天空像素佔比不足或殘留過多結構邊緣"
+            )
+
+        if enforce_low_rise_truncation and not cv_rooftop_envelope_pass:
+            t1["envelope_and_sky_compliant"] = False
+            for breach_zone in cv_envelope_breached_zones:
+                if (
+                    breach_zone == TopologicalZoneType.SKY_CANVAS.value
+                    or breach_zone not in zone_verification_map
+                ):
+                    continue
+                zone_verification_map[breach_zone] = False
+                if breach_zone not in failed_zones:
+                    failed_zones.insert(FIRST_ITEM_INDEX, breach_zone)
+            override_reasons.append(
+                f"[CV 分側屋頂高度包絡攔截] 縱使上層天空開闊，以下分區建築實測屋頂高度仍突破低層包絡上限: "
+                f"{cv_envelope_breached_zones} (實測分側高度={cv_compliance.get('cv_measured_building_height_by_side', {})})"
+            )
+
         if bool(cv_compliance.get("haze_washout_detected", False)):
             haze_washout = True
             t1["render_integrity_and_color_valid"] = False
-            zone_verification_map[TopologicalZoneType.STREET_CORRIDOR.value] = (
-                False
-            )
-            if TopologicalZoneType.STREET_CORRIDOR.value not in failed_zones:
-                failed_zones.insert(
-                    0, TopologicalZoneType.STREET_CORRIDOR.value
-                )
+            zone_verification_map[foreground_zone] = False
+            if foreground_zone not in failed_zones:
+                failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
             override_reasons.append(
                 "[CV 物理攔截] 畫面對比度或色彩飽和度過低，存在明顯霧化或黑白退化"
             )
@@ -2284,11 +2776,14 @@ CRITICAL BLIND FORENSIC RULES:
                 "under_restyled_zones",
                 [TopologicalZoneType.CENTRAL_BACKDROP.value],
             ):
-                if u_zone == TopologicalZoneType.SKY_CANVAS.value:
+                if (
+                    u_zone == TopologicalZoneType.SKY_CANVAS.value
+                    or u_zone not in zone_verification_map
+                ):
                     continue
                 zone_verification_map[u_zone] = False
                 if u_zone not in failed_zones:
-                    failed_zones.insert(0, u_zone)
+                    failed_zones.insert(FIRST_ITEM_INDEX, u_zone)
             override_reasons.append(
                 f"[CV 原圖複製攔截] 非天空分區像素變化過低 ({cv_compliance.get('under_restyled_zones', [])})，存在未重繪原圖殘留"
             )
@@ -2302,9 +2797,9 @@ CRITICAL BLIND FORENSIC RULES:
     if not pass_identity:
         id_reason = s_id.get("identity_failure_reason", "場景身份或道路尺度不符")
         override_reasons.append(f"[P3 場景身份一票否決] {id_reason}")
-        zone_verification_map[TopologicalZoneType.STREET_CORRIDOR.value] = False
-        if TopologicalZoneType.STREET_CORRIDOR.value not in failed_zones:
-            failed_zones.insert(0, TopologicalZoneType.STREET_CORRIDOR.value)
+        zone_verification_map[foreground_zone] = False
+        if foreground_zone not in failed_zones:
+            failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
 
     pass_t1 = (
         is_photorealistic
@@ -2349,7 +2844,7 @@ CRITICAL BLIND FORENSIC RULES:
     raw_score = round(
         (sum(1 for chk in sub_checks if chk) / float(len(sub_checks)))
         * PERCENTAGE_SCALE,
-        2,
+        SCORE_ROUND_DIGITS,
     )
     qa_compliance_score = (
         raw_score if overall_pass else min(MAX_SCORE_ON_VETO, raw_score)
@@ -2359,7 +2854,7 @@ CRITICAL BLIND FORENSIC RULES:
         "NONE"
         if overall_pass
         else (
-            failed_zones[0]
+            failed_zones[FIRST_ITEM_INDEX]
             if failed_zones
             else TopologicalZoneType.CENTRAL_BACKDROP.value
         )
@@ -2391,9 +2886,11 @@ CRITICAL BLIND FORENSIC RULES:
     merged_semantic_data.pop("color_reference_bytes", None)
     merged_semantic_data.pop("reference_image_bytes", None)
     merged_semantic_data["plan_id"] = plan_id
+    merged_semantic_data["schema_version"] = PLAN_SCHEMA_VERSION
     merged_semantic_data["historical_reference_applied"] = (
         historical_reference_applied
     )
+    merged_semantic_data["measured_hsv_saturation"] = measured_gen_saturation
     merged_semantic_data["pass_validation"] = overall_pass
     merged_semantic_data["error_level"] = error_level
     merged_semantic_data["zone_verification_map"] = zone_verification_map
@@ -2402,7 +2899,7 @@ CRITICAL BLIND FORENSIC RULES:
     verdict_label = (
         "✅ PASS"
         if overall_pass
-        else f"❌ REJECT (QA得分={qa_compliance_score} | 寫實全彩={is_photorealistic} | 車輛合規={vehicles_realistic} | 行人合規={pedestrians_authentic} | 未達標分區={failed_zones})"
+        else f"❌ REJECT (QA得分={qa_compliance_score} | 寫實全彩={is_photorealistic} | HSV飽和度={measured_gen_saturation} | 車輛合規={vehicles_realistic} | 行人合規={pedestrians_authentic} | 未達標分區={failed_zones})"
     )
     logger.info(
         f"⚖️ [Stage 4 三圖對照取證結果] Plan: {plan_id} (QA附歷史圖={has_ref_image} | 生成器IPAdapter實證生效={historical_reference_applied}) | "
@@ -2414,12 +2911,14 @@ CRITICAL BLIND FORENSIC RULES:
         "pass": overall_pass,
         "qa_compliance_score": qa_compliance_score,
         "passing_zone_count": passing_zone_count,
+        "total_zone_count": len(zone_verification_map),
         "pass_scene_identity": pass_identity,
         "is_photorealistic": is_photorealistic,
         "daylight_ok": daylight_ok,
         "vehicles_realistic": vehicles_realistic,
         "pedestrians_authentic": pedestrians_authentic,
         "historical_reference_applied": historical_reference_applied,
+        "measured_hsv_saturation": measured_gen_saturation,
         "measured_building_height_ratio": measured_height,
         "estimated_max_building_stories": estimated_stories,
         "has_valid_global_foundation": has_valid_global_foundation,
