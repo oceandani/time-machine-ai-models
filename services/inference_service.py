@@ -150,6 +150,9 @@ IPADAPTER_STATUS_BYPASSED_OBJECT_INFO_UNAVAILABLE = (
     "BYPASSED_OBJECT_INFO_UNAVAILABLE"
 )
 IPADAPTER_STATUS_BYPASSED_MISSING_NODE = "BYPASSED_MISSING_IPADAPTER_NODE"
+IPADAPTER_STATUS_BYPASSED_UNSUPPORTED_PRESET = (
+    "BYPASSED_UNSUPPORTED_IPADAPTER_PRESET"
+)
 IPADAPTER_STATUS_BYPASSED_MISSING_ADAPTER = "BYPASSED_MISSING_IPADAPTER_MODEL"
 IPADAPTER_STATUS_BYPASSED_MISSING_CLIPVISION = (
     "BYPASSED_MISSING_CLIPVISION_MODEL"
@@ -193,8 +196,10 @@ POST_COMPLETE_QUEUE_SETTLE_TIMEOUT_SEC = 2.0
 POST_COMPLETE_QUEUE_SETTLE_INTERVAL_SEC = 0.1
 RECENTLY_COMPLETED_GRACE_SEC = 5.0
 IN_FLIGHT_STALL_SUSPECT_SEC = 60.0
+IN_FLIGHT_NON_PROGRESS_NODE_STALL_SEC = 120.0
+IN_FLIGHT_HISTORY_POLLING_STALL_MULTIPLIER = 2.5
 HTTP_POLL_TIMEOUT_SEC = 2.0
-OBJECT_INFO_TIMEOUT_SEC = 10.0
+OBJECT_INFO_TIMEOUT_SEC = 5.0
 OBJECT_INFO_CACHE_TTL_SEC = 30.0
 QUEUE_API_TIMEOUT_SEC = 3.0
 UPLOAD_HTTP_TIMEOUT_SEC = 30.0
@@ -202,6 +207,9 @@ DOWNLOAD_HTTP_TIMEOUT_SEC = 30.0
 PROMPT_SUBMIT_TIMEOUT_SEC = 15.0
 POST_INTERRUPT_VERIFY_DELAY_SEC = 1.0
 WORKFLOW_EXECUTION_TIMEOUT_SEC = 600
+ESTIMATED_TYPICAL_WORKFLOW_SEC = 60.0
+ESTIMATED_TYPICAL_DEPTH_SEC = 20.0
+MIN_ESTIMATED_REMAINING_SEC = 10.0
 MIN_DEPTH_EXTRACTION_TIMEOUT_SEC = 15
 DEFAULT_DEPTH_EXTRACTION_TIMEOUT_SEC = 90
 DEPTH_EXTRACTION_TIMEOUT_SEC = _resolve_int_env(
@@ -217,6 +225,7 @@ DEFAULT_NODE_OUTPUT_SLOT = 0
 POSITIVE_COND_OUTPUT_SLOT = 0
 NEGATIVE_COND_OUTPUT_SLOT = 1
 IPADAPTER_OBJ_OUTPUT_SLOT = 1
+CHECKPOINT_VAE_OUTPUT_SLOT = 2
 NODE_LINK_NODE_ID_INDEX = 0
 NODE_LINK_OUTPUT_SLOT_INDEX = 1
 MIN_NODE_LINK_PARTS = 2
@@ -244,7 +253,10 @@ DEFAULT_DEPTH_CONTROLNET_STRENGTH = 0.65
 DEFAULT_DEPTH_CONTROLNET_END_PERCENT = 0.70
 DEFAULT_DENOISE = 0.94
 
-MIN_ACTIVE_DEPTH_STRENGTH = 0.01
+# 跨檔案單一真實來源：MIN_ACTIVE_DEPTH_STRENGTH=0.0 為 core/image_processor.py 與 services/agent_service.py
+# 共用之「關閉深度控制」零值常數，嚴禁變更語義；啟用深度時之最小正強度下限改由 MIN_ENABLED_DEPTH_STRENGTH 獨立約束
+MIN_ACTIVE_DEPTH_STRENGTH = 0.0
+MIN_ENABLED_DEPTH_STRENGTH = 0.01
 MIN_ACTIVE_CONTROLNET_STRENGTH = 0.01
 MIN_ACTIVE_END_PERCENT = 0.01
 MIN_ACTIVE_IPADAPTER_WEIGHT = 0.01
@@ -356,25 +368,32 @@ QUEUE_STATE_PENDING = "PENDING"
 QUEUE_STATE_NOT_IN_QUEUE = "NOT_IN_QUEUE"
 QUEUE_STATE_QUERY_FAILED = "QUERY_FAILED"
 
-# 安全日誌脫敏規則 (Baseline v2.0 鐵律 #1)：
-# 覆蓋 xet-read-token、Basic Auth URL、非 Header Basic/Bearer Base64 憑證、裸露 Google/Gemini AIza Key、
-# HF Token、帶底線/連字號前後綴之憑證鍵名 (hf_token/token_value/secret_data/password_raw 等)、
-# 轉義引號 JSON (\"access_token\": \"...\")、雙引號 JSON / 單引號 Python dict / HTTP Header
-# 及明文與 URL 編碼 Query 參數 (%3Ftoken%3D / %26sig%3D / %26key%3D)
-_SENSITIVE_CORE_KEYS = (
+# 安全日誌脫敏規則 (Baseline v2.0 鐵律 #1，全線性時間 O(n) 零 ReDoS 風險)：
+# 1. 前後綴字元集 [A-Za-z0-9.] 與分隔符 [_-] 嚴格互斥並設上限，杜絕指數級回溯。
+# 2. 區分可擴展敏感字根與僅精準匹配短鍵 (sig/key/auth)，避免誤殺 input_key/cache_key/outputs_keys。
+# 3. 覆蓋多行 PEM 私鑰、轉義雙引號/單引號 JSON、一般 JSON/Python dict、HTTP Header 及 URL 編碼 Query 參數。
+_SENSITIVE_EXPANDABLE_KEYS = (
     r"access_token|refresh_token|id_token|api_key|apikey|"
-    r"x-goog-api-key|x-api-key|token|secret|signature|sig|key|auth|"
+    r"x-goog-api-key|x-api-key|private_key|secret_key|signing_key|"
+    r"client_key|master_key|encryption_key|session_key|auth_key|"
+    r"auth_token|auth_header|token|secret|signature|"
     r"password|passwd|authorization|proxy-authorization|cookie|set-cookie|"
     r"credential|x-amz-credential|x-amz-signature|x-amz-security-token|"
     r"awsaccesskeyid|googleaccessid"
 )
+_SENSITIVE_EXACT_ONLY_KEYS = r"sig|key|auth"
 _SENSITIVE_KEY_NAMES = (
-    rf"(?:[A-Za-z0-9.-]+[_-])*(?:{_SENSITIVE_CORE_KEYS})(?:[_-][A-Za-z0-9_.-]+)?"
+    rf"(?:(?:[A-Za-z0-9.]+[_-]){{0,4}}(?:{_SENSITIVE_EXPANDABLE_KEYS})(?:[_-][A-Za-z0-9.]+){{0,3}}"
+    rf"|(?:{_SENSITIVE_EXACT_ONLY_KEYS}))"
 )
 _SENSITIVE_HEADER_NAMES = (
     r"authorization|proxy-authorization|x-goog-api-key|x-api-key|cookie|set-cookie"
 )
 SENSITIVE_LOG_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "<REDACTED_PRIVATE_KEY>",
+    ),
     (r"(xet-read-token/)[^\s\"'&?#]+", r"\1<REDACTED>"),
     (r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1<REDACTED>@"),
     (r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", r"\1<REDACTED>"),
@@ -382,11 +401,25 @@ SENSITIVE_LOG_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (r"\bAIza[0-9A-Za-z\-_]{20,}", "<REDACTED>"),
     (r"\bhf_[A-Za-z0-9]{10,}\b", "<REDACTED>"),
     (
-        rf'((?:\\+)"(?:{_SENSITIVE_KEY_NAMES})(?:\\+)"\s*:\s*(?:\\+)")(?:(?!(?:\\+)").)*?((?:\\+)")',
-        r"\1<REDACTED>\2",
+        rf'((\\+)"(?:{_SENSITIVE_KEY_NAMES})\2"\s*:\s*\2")(?:\\\\\\\\|\\\\\\"|\\\\[^\\"]|\\[^\\"]|[^\\"])*(\2")',
+        r"\1<REDACTED>\3",
     ),
-    (rf'("(?:{_SENSITIVE_KEY_NAMES})"\s*:\s*")((?:\\.|[^"\\])*)(")', r"\1<REDACTED>\3"),
-    (rf"('(?:{_SENSITIVE_KEY_NAMES})'\s*:\s*')((?:\\.|[^'\\])*)(')", r"\1<REDACTED>\3"),
+    (
+        rf"((\\+)'(?:{_SENSITIVE_KEY_NAMES})\2'\s*:\s*\2')(?:\\\\\\\\|\\\\\\'|\\\\[^\\']|\\[^\\']|[^\\'])*(\2')",
+        r"\1<REDACTED>\3",
+    ),
+    (rf'("(?:{_SENSITIVE_KEY_NAMES})"\s*:\s*")((?:\\[\s\S]|[^"\\])*)(")', r"\1<REDACTED>\3"),
+    (rf"('(?:{_SENSITIVE_KEY_NAMES})'\s*:\s*')((?:\\[\s\S]|[^'\\])*)(')", r"\1<REDACTED>\3"),
+    (
+        rf'((\\+)"(?:{_SENSITIVE_KEY_NAMES})\2"\s*:\s*\2")(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])+$',
+        r"\1<REDACTED>",
+    ),
+    (
+        rf"((\\+)'(?:{_SENSITIVE_KEY_NAMES})\2'\s*:\s*\2')(?:\\\\\\\\|\\\\\\'|\\\\[^\\'\r\n]|\\[^\\'\r\n]|[^\\'\r\n])+$",
+        r"\1<REDACTED>",
+    ),
+    (rf'("(?:{_SENSITIVE_KEY_NAMES})"\s*:\s*")(?:\\[^\r\n]|[^"\\\r\n])+$', r"\1<REDACTED>"),
+    (rf"('(?:{_SENSITIVE_KEY_NAMES})'\s*:\s*')(?:\\[^\r\n]|[^'\\\r\n])+$", r"\1<REDACTED>"),
     (
         rf"((?<![A-Za-z0-9_\-\"'])(?:{_SENSITIVE_HEADER_NAMES})\s*:\s*)[^\r\n,}}\]\"']+",
         r"\1<REDACTED>",
@@ -438,9 +471,14 @@ IPADAPTER_PRESET_CLIPVISION_RULES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+SHARED_MULTI_MODEL_CKPT_DIRS = ("annotators",)
+
 BASE_IMAGE_NODE_ID = "1"
 MASK_IMAGE_NODE_ID = "2"
+MASK_TO_MASK_NODE_ID = "3"
 CHECKPOINT_NODE_ID = "4"
+POSITIVE_PROMPT_NODE_ID = "5"
+NEGATIVE_PROMPT_NODE_ID = "6"
 MLSD_LOADER_NODE_ID = "7"
 MLSD_PREPROCESSOR_NODE_ID = "8"
 MLSD_CONTROLNET_APPLY_NODE_ID = "9"
@@ -494,11 +532,13 @@ _CACHED_NODE_OBJECT_INFO: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 _COMFYUI_SUBMIT_LOCK = threading.Lock()
 _COMFYUI_TRACKED_STATE_LOCK = threading.Lock()
-# prompt_id -> {"submitted_ts": float, "deadline_ts": float, "last_activity_ts": float, "has_progress_events": bool, "ws_disconnected": bool}
+# prompt_id -> {"submitted_ts": float, "deadline_ts": float, "last_activity_ts": float, "running_since_ts": Optional[float], "expected_duration_sec": float, "has_progress_events": bool, "ws_disconnected": bool}
 _IN_FLIGHT_OUR_PROMPTS: Dict[str, Dict[str, Any]] = {}
 _KNOWN_LOCKED_PROMPT_IDS: Set[str] = set()
 # prompt_id -> expiry_monotonic_ts (保護剛完成但 ComfyUI 尚未自 /queue 清除之瞬間競態)
 _RECENTLY_COMPLETED_PROMPT_IDS: Dict[str, float] = {}
+_CLEANUP_WARN_LOCK = threading.Lock()
+_CLEANUP_UNAVAILABLE_WARNED = False
 
 
 class ComfyUIThreadLockedError(RuntimeError):
@@ -555,7 +595,12 @@ def _sanitize_sensitive_log_text(raw_text: Any) -> str:
     """對外部節點回傳、Python 字典序列化字串或異常訊息執行零信任憑證脫敏，嚴禁明文回顯敏感資訊。"""
     sanitized = str(raw_text or "")
     for pattern, replacement in SENSITIVE_LOG_PATTERNS:
-        sanitized = re.sub(pattern, replacement, sanitized, flags=re.IGNORECASE)
+        sanitized = re.sub(
+            pattern,
+            replacement,
+            sanitized,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
     return sanitized
 
 
@@ -760,9 +805,15 @@ def _get_comfyui_object_info(
                         f"⚠️ 查詢 ComfyUI /object_info/{node_name} 回傳非 200 狀態碼: {resp.status_code}"
                     )
                     fetch_ok = False
-            except (requests.exceptions.RequestException, ValueError) as e:
+            except requests.exceptions.RequestException as e:
                 logger.warning(
-                    f"⚠️ 無法查詢 ComfyUI /object_info/{node_name}: {_sanitize_sensitive_log_text(e)}"
+                    f"⚠️ 無法連線 ComfyUI /object_info/{node_name}，立即熔斷剩餘節點查詢: "
+                    f"{_sanitize_sensitive_log_text(e)}"
+                )
+                return result, False
+            except ValueError as e:
+                logger.warning(
+                    f"⚠️ ComfyUI /object_info/{node_name} JSON 解析失敗: {_sanitize_sensitive_log_text(e)}"
                 )
                 fetch_ok = False
         return result, fetch_ok
@@ -998,34 +1049,93 @@ def _assert_comfyui_queue_healthy(
         )
 
     running_set = set(running_ids)
+    pending_set = set(pending_ids)
     unique_tracked_ids = list(dict.fromkeys(tracked_active_ids))
     stalled_ids: List[str] = []
-    total_remaining_sec = ZERO_FLOAT
+    total_estimated_remaining_sec = ZERO_FLOAT
+    history_poll_stall_sec = min(
+        float(WORKFLOW_EXECUTION_TIMEOUT_SEC),
+        IN_FLIGHT_NON_PROGRESS_NODE_STALL_SEC
+        * IN_FLIGHT_HISTORY_POLLING_STALL_MULTIPLIER,
+    )
     for pid in unique_tracked_ids:
         meta = active_ours[pid]
         deadline_ts = float(meta["deadline_ts"])
-        idle_sec = now - float(meta["last_activity_ts"])
+        last_activity_ts = float(meta["last_activity_ts"])
         is_running = pid in running_set
+        is_pending = pid in pending_set
         is_overdue = now > deadline_ts
         has_ws_progress = bool(meta.get("has_progress_events", False))
         is_history_polling = bool(meta.get("ws_disconnected", False))
-        # 僅對執行中且已逾總限時，或已進入 WS 進度回報且非 /history 輪詢模式之任務執行停滯判定，
-        # 杜絕誤殺 PENDING 排隊任務、無 progress 事件之冷啟動節點或 WS 斷線改走 /history 輪詢之任務
+        running_since_raw = meta.get("running_since_ts")
+        if is_pending and not meta.get("was_pending", False):
+            with _COMFYUI_TRACKED_STATE_LOCK:
+                live_entry = _IN_FLIGHT_OUR_PROMPTS.get(pid)
+                if live_entry is not None:
+                    live_entry["was_pending"] = True
+            meta = {**meta, "was_pending": True}
+        if is_running and running_since_raw is None:
+            if meta.get("was_pending", False):
+                # 由 PENDING 剛轉入 RUNNING 且尚未收到首筆 WS executing 事件：以轉入時刻起算，避免排隊逾 120s 瞬間誤殺
+                running_since_ts = now
+                with _COMFYUI_TRACKED_STATE_LOCK:
+                    live_entry = _IN_FLIGHT_OUR_PROMPTS.get(pid)
+                    if (
+                        live_entry is not None
+                        and live_entry.get("running_since_ts") is None
+                    ):
+                        live_entry["running_since_ts"] = now
+            else:
+                # 未曾經歷 PENDING 即直接卡死於啟動前：維持以 submitted_ts 起算，不重發 120s 寬限
+                running_since_ts = float(meta["submitted_ts"])
+        else:
+            running_since_ts = (
+                float(running_since_raw)
+                if running_since_raw is not None
+                else float(meta["submitted_ts"])
+            )
+        # 依執行中有效活躍時間判斷停滯：WS 正常且已進入 progress 節點 60s；無 progress 節點 120s；
+        # WS 斷線改走 /history 輪詢則放寬至 300s，避免 1024px 高解析度長推論超過 120s 遭誤殺
+        running_idle_sec = max(
+            ZERO_FLOAT, now - max(last_activity_ts, running_since_ts)
+        )
         if is_running and (
             is_overdue
             or (
-                has_ws_progress
-                and not is_history_polling
-                and idle_sec > IN_FLIGHT_STALL_SUSPECT_SEC
+                not is_history_polling
+                and has_ws_progress
+                and running_idle_sec > IN_FLIGHT_STALL_SUSPECT_SEC
+            )
+            or (
+                not is_history_polling
+                and not has_ws_progress
+                and running_idle_sec > IN_FLIGHT_NON_PROGRESS_NODE_STALL_SEC
+            )
+            or (
+                is_history_polling
+                and running_idle_sec > history_poll_stall_sec
             )
         ):
             stalled_ids.append(pid)
-        rem_sec = max(ZERO_FLOAT, deadline_ts - now)
-        total_remaining_sec += rem_sec
+        rem_deadline_sec = max(ZERO_FLOAT, deadline_ts - now)
+        expected_dur = float(
+            meta.get("expected_duration_sec", ESTIMATED_TYPICAL_WORKFLOW_SEC)
+        )
+        if is_running:
+            elapsed_running = max(ZERO_FLOAT, now - running_since_ts)
+            est_rem_sec = min(
+                rem_deadline_sec,
+                max(MIN_ESTIMATED_REMAINING_SEC, expected_dur - elapsed_running),
+            )
+        else:
+            est_rem_sec = min(rem_deadline_sec, expected_dur)
+        total_estimated_remaining_sec += est_rem_sec
 
     if stalled_ids:
         logger.error(
-            f"🚨 [{caller_label}] 前序執行中受控任務 {stalled_ids} 逾時或超過 {IN_FLIGHT_STALL_SUSPECT_SEC:.0f}s 無進度心跳，"
+            f"🚨 [{caller_label}] 前序執行中受控任務 {stalled_ids} 逾時或無節點/進度心跳 "
+            f"(progress>{IN_FLIGHT_STALL_SUSPECT_SEC:.0f}s / non-progress>{IN_FLIGHT_NON_PROGRESS_NODE_STALL_SEC:.0f}s "
+            f"/ history-poll>{history_poll_stall_sec:.0f}s)，"
             "拒絕排隊以免受卡死任務拖累！"
         )
         raise HTTPException(
@@ -1038,9 +1148,9 @@ def _assert_comfyui_queue_healthy(
             },
         )
 
-    if total_remaining_sec >= float(requested_timeout_sec):
+    if total_estimated_remaining_sec >= float(requested_timeout_sec):
         logger.warning(
-            f"⚠️ [{caller_label}] 前序受控任務累計尚有最高 {total_remaining_sec:.0f}s 預算 "
+            f"⚠️ [{caller_label}] 前序受控任務累計預估尚需 {total_estimated_remaining_sec:.0f}s "
             f"(共 {len(unique_tracked_ids)} 個任務)，超過本次任務逾時上限 {requested_timeout_sec:.0f}s，"
             "拒絕排隊避免於 PENDING 逾時失敗。"
         )
@@ -1050,9 +1160,11 @@ def _assert_comfyui_queue_healthy(
                 "error": "COMFYUI_QUEUE_WAIT_EXCEEDS_TIMEOUT_BUDGET",
                 "caller": caller_label,
                 "active_prompt_ids": unique_tracked_ids,
-                "estimated_queue_remaining_sec": round(total_remaining_sec, 1),
+                "estimated_queue_remaining_sec": round(
+                    total_estimated_remaining_sec, 1
+                ),
                 "requested_timeout_sec": float(requested_timeout_sec),
-                "message": "前序進行中任務累計預估剩餘上限超過本次任務逾時預算，拒絕排隊以免跨任務逾時拖累。",
+                "message": "前序進行中任務累計預估剩餘時間超過本次任務逾時預算，拒絕排隊以免跨任務逾時拖累。",
             },
         )
 
@@ -1209,7 +1321,8 @@ def _collect_comfyui_input_dirs() -> List[Path]:
 def _cleanup_uploaded_comfyui_inputs(
     uploaded_names: List[str], required_prefix: str
 ) -> None:
-    """最佳努力回收本輪上傳之帶隔離前綴輸入暫存檔，防止 ComfyUI input/ 無限累積孤兒 PNG。"""
+    """最佳努力回收本輪上傳之帶隔離前綴輸入暫存檔；若遠端或未配置 COMFYUI_INPUT_DIR 則發出可觀測告警防靜默累積。"""
+    global _CLEANUP_UNAVAILABLE_WARNED
     if not CLEANUP_UPLOADED_COMFYUI_INPUTS or not uploaded_names:
         return
     clean_prefix = re.sub(r"[^A-Za-z0-9_-]", "", required_prefix)[
@@ -1220,25 +1333,51 @@ def _cleanup_uploaded_comfyui_inputs(
 
     input_dirs = _collect_comfyui_input_dirs()
     if not input_dirs:
+        should_warn_missing_dir = False
+        with _CLEANUP_WARN_LOCK:
+            if not _CLEANUP_UNAVAILABLE_WARNED:
+                _CLEANUP_UNAVAILABLE_WARNED = True
+                should_warn_missing_dir = True
+        if should_warn_missing_dir:
+            logger.warning(
+                "⚠️ 未偵測到本機 ComfyUI input 目錄 (若 ComfyUI 部署於遠端或使用自訂路徑，"
+                "請配置 COMFYUI_INPUT_DIR 或排程清理遠端 input/ 暫存檔，避免孤兒 PNG 累積)。"
+            )
         return
 
     expected_start = f"{clean_prefix}_"
+    cleaned_count = 0
+    eligible_count = 0
     for raw_name in uploaded_names:
         safe_base = os.path.basename(str(raw_name or "").replace("\\", "/"))
         if not safe_base or safe_base != raw_name:
             continue
         if not safe_base.startswith(expected_start):
             continue
+        eligible_count += 1
         for input_dir in input_dirs:
             candidate = input_dir / safe_base
             if candidate.is_file():
                 try:
                     candidate.unlink()
+                    cleaned_count += 1
                 except OSError as unlink_err:
                     logger.debug(
                         f"清理 ComfyUI 暫存輸入檔 {safe_base} 略過: {_sanitize_sensitive_log_text(unlink_err)}"
                     )
                 break
+
+    if eligible_count > 0 and cleaned_count == 0:
+        should_warn_unmatched = False
+        with _CLEANUP_WARN_LOCK:
+            if not _CLEANUP_UNAVAILABLE_WARNED:
+                _CLEANUP_UNAVAILABLE_WARNED = True
+                should_warn_unmatched = True
+        if should_warn_unmatched:
+            logger.warning(
+                f"⚠️ 本機掃描目錄 {[str(d) for d in input_dirs]} 未找到剛上傳的暫存檔 "
+                f"(prefix={clean_prefix})，請確認 COMFYUI_INPUT_DIR 是否與 ComfyUI 實際 input/ 一致。"
+            )
 
 
 def _has_incomplete_weight_artifacts(
@@ -1248,8 +1387,10 @@ def _has_incomplete_weight_artifacts(
     精準判定目標權重檔案是否仍存在未完成下載殘檔：
     1. 目標檔名或解析後實體檔名本身不得以未完成後綴結尾 (不含 .lock，因 filelock 會合法常駐)。
     2. 檢查 file_path 同層與 resolved_path 同層 (如 HF blobs/<sha256>.incomplete) 是否存在精準對應殘檔。
-    3. 檢查同層 .cache/huggingface/download/ (含子目錄) 是否存在任何未完成下載殘檔
-       (涵蓋 huggingface_hub local_dir 模式之 {filename_hash}.{etag}.incomplete 命名規則，不誤殺 .lock)。
+    3. 檢查同層 .cache/huggingface/download/：
+       - 專屬單模型倉庫目錄：掃描全部未完成殘檔 (覆蓋 {filename_hash}.{etag}.incomplete，忽略 .lock)。
+       - 共享多模型倉庫目錄 (如 lllyasviel/Annotators/)：僅比對歸屬目標檔名前綴或既有 .metadata etag，
+         杜絕其他無關預處理器殘檔誤殺已完整落盤之 MiDaS 權重。
     """
     for candidate_name in (file_path.name.lower(), resolved_path.name.lower()):
         if candidate_name.endswith(INCOMPLETE_WEIGHT_SUFFIXES):
@@ -1277,10 +1418,35 @@ def _has_incomplete_weight_artifacts(
         *HF_LOCAL_DOWNLOAD_CACHE_SUBPATH
     )
     if hf_dl_cache_dir.is_dir():
+        is_shared_repo_dir = (
+            file_path.parent.name.lower() in SHARED_MULTI_MODEL_CKPT_DIRS
+        )
+        target_prefix_low = f"{file_path.name.lower()}."
+        target_etag_low: Optional[str] = None
+        if is_shared_repo_dir:
+            meta_file = hf_dl_cache_dir / f"{file_path.name}.metadata"
+            if meta_file.is_file():
+                try:
+                    meta_lines = meta_file.read_text(
+                        encoding="utf-8", errors="ignore"
+                    ).splitlines()
+                    if len(meta_lines) >= 2 and meta_lines[1].strip():
+                        target_etag_low = meta_lines[1].strip().lower()
+                except OSError:
+                    target_etag_low = None
         try:
             for item in hf_dl_cache_dir.rglob("*"):
-                if item.is_file() and item.name.lower().endswith(
-                    INCOMPLETE_WEIGHT_SUFFIXES
+                if not item.is_file():
+                    continue
+                item_low = item.name.lower()
+                if not item_low.endswith(INCOMPLETE_WEIGHT_SUFFIXES):
+                    continue
+                if not is_shared_repo_dir:
+                    return True
+                # 共享目錄 (如 lllyasviel/Annotators/) 僅比對歸屬目標檔名或既有 .metadata etag 之殘檔，
+                # 禁止無 .metadata 或跨檔時間戳連坐誤殺手動離線落盤之合法權重 (如 dpt_hybrid-midas-501f0c75.pt)
+                if item_low.startswith(target_prefix_low) or (
+                    target_etag_low is not None and target_etag_low in item_low
                 ):
                     return True
         except OSError:
@@ -1399,12 +1565,10 @@ def _validate_clip_vision_for_preset(
     )
     rule = IPADAPTER_PRESET_CLIPVISION_RULES.get(preset_name)
     if not rule:
-        if installed_clips:
-            return True, [], installed_clips
         return (
             False,
             [
-                f"任何相容於 preset '{preset_name}' 之 CLIP Vision 模型 (請放置於 {CLIP_VISION_INSTALL_DIR})"
+                f"未登錄於官方安全配對白名單之 IPAdapter preset '{preset_name}'，拒絕靜默跳過 CLIP Vision 架構預檢"
             ],
             installed_clips,
         )
@@ -1445,6 +1609,14 @@ def _preflight_verify_checkpoint_exists(
         )
         resolved = _resolve_installed_model_option(installed, target_ckpt_name)
     if not resolved:
+        if not info_ok:
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "COMFYUI_OBJECT_INFO_UNAVAILABLE",
+                    "message": "無法連線取得 ComfyUI /object_info/CheckpointLoaderSimple，拒絕在未完成預檢前上傳圖片。",
+                },
+            )
         ckpt_info, info_ok = _get_comfyui_object_info(
             node_names=("CheckpointLoaderSimple",), force_refresh=True
         )
@@ -1480,8 +1652,9 @@ def _preflight_verify_base_workflow_assets(
     """
     路線 A 與全地貌基礎離線資產硬預檢 (支援子目錄路徑，快取缺件時自動重整一次並回傳最新 obj_info)：
     驗證 M-LSDPreprocessor 已註冊，且本地已安裝目標 Inpainting Checkpoint 與 M-LSD ControlNet。
+    若連線已失敗 (obj_info_ok=False) 立即熔斷，不再重複發起全組 force_refresh 阻塞。
     """
-    if not obj_info_ok or not obj_info:
+    if obj_info_ok and not obj_info:
         obj_info, obj_info_ok = _get_comfyui_object_info(
             node_names=BASE_WORKFLOW_REQUIRED_OBJECT_INFO_NODES,
             force_refresh=True,
@@ -1520,7 +1693,18 @@ def _preflight_verify_base_workflow_assets(
             node_names=BASE_WORKFLOW_REQUIRED_OBJECT_INFO_NODES,
             force_refresh=True,
         )
-        if refresh_ok and refreshed:
+        if not refresh_ok:
+            logger.error(
+                "🚨 [基礎模型預檢失敗] 強制重整 ComfyUI 基礎節點 /object_info 連線失敗！"
+            )
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "COMFYUI_OBJECT_INFO_UNAVAILABLE",
+                    "message": "無法連線取得 ComfyUI /object_info，拒絕在未完成離線模型預檢下啟動生成。",
+                },
+            )
+        if refreshed:
             obj_info = refreshed
             resolved_ckpt, resolved_mlsd, has_mlsd_node = _check_once(obj_info)
 
@@ -1778,7 +1962,7 @@ def extract_real_scene_depth_map(
     obj_info, obj_info_ok = _get_comfyui_object_info(
         node_names=DEPTH_PREPROCESSOR_OBJECT_INFO_NODES, force_refresh=False
     )
-    if not obj_info_ok or not obj_info:
+    if obj_info_ok and not obj_info:
         obj_info, obj_info_ok = _get_comfyui_object_info(
             node_names=DEPTH_PREPROCESSOR_OBJECT_INFO_NODES, force_refresh=True
         )
@@ -2184,7 +2368,7 @@ def _prepare_depth_controlnet_plan(
         _bypass_depth_controlnet_in_payload(prompt_data)
         return False, DEPTH_STATUS_DISABLED_TERRAIN, None
 
-    if depth_controlnet_strength < MIN_ACTIVE_DEPTH_STRENGTH:
+    if depth_controlnet_strength < MIN_ENABLED_DEPTH_STRENGTH:
         raise HTTPException(
             status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
             detail={
@@ -2192,12 +2376,12 @@ def _prepare_depth_controlnet_plan(
                 "parameter": "depth_controlnet_strength",
                 "value": str(depth_controlnet_strength),
                 "allowed_range": [
-                    MIN_ACTIVE_DEPTH_STRENGTH,
+                    MIN_ENABLED_DEPTH_STRENGTH,
                     MAX_CONTROLNET_STRENGTH,
                 ],
                 "message": (
                     f"啟用 Depth ControlNet 時 depth_controlnet_strength ({depth_controlnet_strength}) "
-                    f"必須 >= {MIN_ACTIVE_DEPTH_STRENGTH:.2f}，拒絕 (0.00, {MIN_ACTIVE_DEPTH_STRENGTH:.2f}) 零約束縫隙！"
+                    f"必須 >= {MIN_ENABLED_DEPTH_STRENGTH:.2f}，拒絕 (0.00, {MIN_ENABLED_DEPTH_STRENGTH:.2f}) 零約束縫隙！"
                 ),
             },
         )
@@ -2226,7 +2410,18 @@ def _prepare_depth_controlnet_plan(
         refreshed_cn, refresh_ok = _get_comfyui_object_info(
             node_names=("ControlNetLoader",), force_refresh=True
         )
-        if refresh_ok and refreshed_cn:
+        if not refresh_ok:
+            logger.error(
+                "🚨 [Depth ControlNet 預檢失敗] 強制重整 ComfyUI /object_info/ControlNetLoader 連線失敗！"
+            )
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "COMFYUI_OBJECT_INFO_UNAVAILABLE",
+                    "message": "無法連線取得 ComfyUI /object_info/ControlNetLoader，拒絕在未完成深度模型預檢前執行。",
+                },
+            )
+        if refreshed_cn:
             installed_controlnets = _extract_combo_options(
                 refreshed_cn, "ControlNetLoader", "control_net_name"
             )
@@ -2415,7 +2610,7 @@ def _prepare_ipadapter_conditioning_plan(
         node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES, force_refresh=False
     )
     refreshed_once = False
-    if not obj_info_ok or not all(
+    if obj_info_ok and not all(
         n in obj_info for n in IPADAPTER_REQUIRED_OBJECT_INFO_NODES
     ):
         obj_info, obj_info_ok = _get_comfyui_object_info(
@@ -2577,6 +2772,9 @@ def _prepare_ipadapter_conditioning_plan(
         )
 
     # 2. 對齊 IPAdapterUnifiedLoader preset 枚舉
+    # [階段 B 邊界註記] 路線 A 期間 global_rebuild_workflow_api.json 凍結，Node 17 暫沿用黑盒
+    # IPAdapterUnifiedLoader 並以前置白名單 + IPAdapterModelLoader/CLIPVisionLoader 預檢收口；
+    # 待階段 B 解凍 JSON 時須拆接顯式 IPAdapterModelLoader + CLIPVisionLoader 並注入實測檔名以完全關閉黑名單 #6。
     valid_presets = _extract_combo_options(
         obj_info, "IPAdapterUnifiedLoader", "preset"
     )
@@ -2584,63 +2782,117 @@ def _prepare_ipadapter_conditioning_plan(
     cur_preset = node17["inputs"].get("preset", chosen_preset)
     if valid_presets and cur_preset not in valid_presets:
         chosen_preset = next(
-            (p for p in PREFERRED_IPADAPTER_PRESETS if p in valid_presets),
+            (
+                p
+                for p in PREFERRED_IPADAPTER_PRESETS
+                if p in valid_presets and p in IPADAPTER_PRESET_CLIPVISION_RULES
+            ),
             valid_presets[COMBO_OPTIONS_INDEX],
         )
     else:
         chosen_preset = cur_preset
     node17["inputs"]["preset"] = chosen_preset
 
-    # 3. 核驗對應 IPAdapter 權重檔已安裝於本地 models/ipadapter/ (陳舊快取缺件時重整一次)
+    # 3. 嚴格限制僅允許白名單內之 preset，杜絕未登錄 preset 靜默略過 Adapter 與 CLIP Vision 架構預檢
     rule = IPADAPTER_PRESET_CLIPVISION_RULES.get(chosen_preset)
-    if rule:
-        required_adapter = str(rule["adapter_filename"])
-        installed_adapters = _extract_combo_options(
-            obj_info, "IPAdapterModelLoader", "ipadapter_file"
+    if not rule:
+        missing_models.append(
+            f"未登錄於安全配對白名單之 IPAdapter preset '{chosen_preset}' "
+            f"(允許清單: {list(IPADAPTER_PRESET_CLIPVISION_RULES.keys())})"
         )
-        if not _resolve_installed_model_option(
-            installed_adapters, required_adapter
-        ) and not refreshed_once:
-            fresh_info, fresh_ok = _get_comfyui_object_info(
-                node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES,
-                force_refresh=True,
+        logger.error(
+            f"🚨 [IPAdapter Preset 白名單攔截] preset='{chosen_preset}' 未收錄於 "
+            "IPADAPTER_PRESET_CLIPVISION_RULES，拒絕靜默略過權重與 CLIP Vision 預檢！"
+        )
+        if strict_required:
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "IPADAPTER_PRESET_UNSUPPORTED",
+                    "historical_reference_applied": False,
+                    "required_preset": chosen_preset,
+                    "supported_presets": list(
+                        IPADAPTER_PRESET_CLIPVISION_RULES.keys()
+                    ),
+                    "missing_models": missing_models,
+                    "message": f"嚴格模式已中止：不支援未登錄白名單之 IPAdapter preset '{chosen_preset}'。",
+                },
             )
-            refreshed_once = True
-            if fresh_ok and fresh_info:
-                obj_info = fresh_info
-                installed_adapters = _extract_combo_options(
-                    obj_info, "IPAdapterModelLoader", "ipadapter_file"
-                )
+        _bypass_ipadapter_in_payload(prompt_data)
+        return (
+            False,
+            IPADAPTER_STATUS_BYPASSED_UNSUPPORTED_PRESET,
+            missing_models,
+            None,
+        )
 
-        if not _resolve_installed_model_option(
-            installed_adapters, required_adapter
-        ):
-            missing_models.append(
-                f"{IPADAPTER_INSTALL_DIR}{required_adapter} (preset: {chosen_preset})"
-            )
+    required_adapter = str(rule["adapter_filename"])
+    installed_adapters = _extract_combo_options(
+        obj_info, "IPAdapterModelLoader", "ipadapter_file"
+    )
+    if not _resolve_installed_model_option(
+        installed_adapters, required_adapter
+    ) and not refreshed_once:
+        fresh_info, fresh_ok = _get_comfyui_object_info(
+            node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES,
+            force_refresh=True,
+        )
+        refreshed_once = True
+        if not fresh_ok:
             logger.error(
-                f"🚨 [IPAdapter 權重預檢失敗] preset='{chosen_preset}' 缺少 {required_adapter} | "
-                f"本地已安裝: {installed_adapters or '空目錄'}"
+                "🚨 [IPAdapter 預檢失敗] 強制重整 ComfyUI IPAdapter /object_info 連線失敗！"
             )
             if strict_required:
                 raise HTTPException(
                     status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
                     detail={
-                        "error": "IPADAPTER_MODEL_NOT_FOUND",
+                        "error": "COMFYUI_OBJECT_INFO_UNAVAILABLE",
                         "historical_reference_applied": False,
-                        "required_preset": chosen_preset,
-                        "missing_models": missing_models,
-                        "installed_ipadapter_models": installed_adapters,
-                        "message": f"嚴格模式已中止：缺少 IPAdapter 權重檔 {required_adapter}。",
+                        "message": "嚴格模式已中止：強制重整 ComfyUI IPAdapter 節點 /object_info 連線失敗。",
                     },
                 )
             _bypass_ipadapter_in_payload(prompt_data)
             return (
                 False,
-                IPADAPTER_STATUS_BYPASSED_MISSING_ADAPTER,
-                missing_models,
+                IPADAPTER_STATUS_BYPASSED_OBJECT_INFO_UNAVAILABLE,
+                ["ComfyUI /object_info 強制重整連線失敗"],
                 None,
             )
+        if fresh_info:
+            obj_info = fresh_info
+            installed_adapters = _extract_combo_options(
+                obj_info, "IPAdapterModelLoader", "ipadapter_file"
+            )
+
+    if not _resolve_installed_model_option(
+        installed_adapters, required_adapter
+    ):
+        missing_models.append(
+            f"{IPADAPTER_INSTALL_DIR}{required_adapter} (preset: {chosen_preset})"
+        )
+        logger.error(
+            f"🚨 [IPAdapter 權重預檢失敗] preset='{chosen_preset}' 缺少 {required_adapter} | "
+            f"本地已安裝: {installed_adapters or '空目錄'}"
+        )
+        if strict_required:
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "IPADAPTER_MODEL_NOT_FOUND",
+                    "historical_reference_applied": False,
+                    "required_preset": chosen_preset,
+                    "missing_models": missing_models,
+                    "installed_ipadapter_models": installed_adapters,
+                    "message": f"嚴格模式已中止：缺少 IPAdapter 權重檔 {required_adapter}。",
+                },
+            )
+        _bypass_ipadapter_in_payload(prompt_data)
+        return (
+            False,
+            IPADAPTER_STATUS_BYPASSED_MISSING_ADAPTER,
+            missing_models,
+            None,
+        )
 
     # 4. 嚴格預檢 CLIP Vision 模型與 preset 的官方型號配對 (陳舊快取缺件時重整一次)
     clip_ok, clip_missing, installed_clips = _validate_clip_vision_for_preset(
@@ -2651,7 +2903,27 @@ def _prepare_ipadapter_conditioning_plan(
             node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES, force_refresh=True
         )
         refreshed_once = True
-        if fresh_ok and fresh_info:
+        if not fresh_ok:
+            logger.error(
+                "🚨 [IPAdapter x CLIP Vision 預檢失敗] 強制重整 ComfyUI CLIP Vision /object_info 連線失敗！"
+            )
+            if strict_required:
+                raise HTTPException(
+                    status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                    detail={
+                        "error": "COMFYUI_OBJECT_INFO_UNAVAILABLE",
+                        "historical_reference_applied": False,
+                        "message": "嚴格模式已中止：強制重整 ComfyUI CLIP Vision 節點 /object_info 連線失敗。",
+                    },
+                )
+            _bypass_ipadapter_in_payload(prompt_data)
+            return (
+                False,
+                IPADAPTER_STATUS_BYPASSED_OBJECT_INFO_UNAVAILABLE,
+                ["ComfyUI /object_info 強制重整連線失敗"],
+                None,
+            )
+        if fresh_info:
             obj_info = fresh_info
             clip_ok, clip_missing, installed_clips = (
                 _validate_clip_vision_for_preset(obj_info, chosen_preset)
@@ -2741,10 +3013,9 @@ def _prepare_ipadapter_conditioning_plan(
         )
     node18["inputs"]["weight_type"] = chosen_wt
 
-    # 6. 覆寫 Node 18 權重並主動強制接線 KSampler.model = ["18", 0]
+    # 6. 強制覆寫 Node 18 權重與 end_at 並主動強制接線 KSampler.model = ["18", 0]
     node18["inputs"]["weight"] = float(ipadapter_weight)
-    if "end_at" in node18["inputs"]:
-        node18["inputs"]["end_at"] = float(ipadapter_end_at)
+    node18["inputs"]["end_at"] = float(ipadapter_end_at)
     prompt_data[KSAMPLER_NODE_ID]["inputs"]["model"] = [
         IPADAPTER_APPLY_NODE_ID,
         DEFAULT_NODE_OUTPUT_SLOT,
@@ -3003,11 +3274,8 @@ def run_comfyui_inpaint(
         )
 
     latent_link = ksampler_inputs.get("latent_image")
-    if not (
-        isinstance(latent_link, list)
-        and len(latent_link) >= MIN_NODE_LINK_PARTS
-        and str(latent_link[NODE_LINK_NODE_ID_INDEX]) == inpaint_encode_node_id
-        and latent_link[NODE_LINK_OUTPUT_SLOT_INDEX] == DEFAULT_NODE_OUTPUT_SLOT
+    if not _is_valid_node_link(
+        latent_link, inpaint_encode_node_id, DEFAULT_NODE_OUTPUT_SLOT
     ):
         raise HTTPException(
             status_code=HTTP_STATUS_INTERNAL_ERROR,
@@ -3213,7 +3481,7 @@ def run_comfyui_global_rebuild(
         MIN_CONTROLNET_STRENGTH,
         MAX_CONTROLNET_STRENGTH,
     )
-    if ZERO_FLOAT < effective_depth_strength < MIN_ACTIVE_DEPTH_STRENGTH:
+    if ZERO_FLOAT < effective_depth_strength < MIN_ENABLED_DEPTH_STRENGTH:
         raise HTTPException(
             status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
             detail={
@@ -3221,13 +3489,13 @@ def run_comfyui_global_rebuild(
                 "parameter": "depth_controlnet_strength",
                 "value": str(depth_controlnet_strength),
                 "allowed_range": [
-                    MIN_ACTIVE_DEPTH_STRENGTH,
+                    MIN_ENABLED_DEPTH_STRENGTH,
                     MAX_CONTROLNET_STRENGTH,
                 ],
                 "message": (
                     f"參數 depth_controlnet_strength={depth_controlnet_strength} 落於 "
-                    f"(0.00, {MIN_ACTIVE_DEPTH_STRENGTH:.2f}) 零約束縫隙；請設為 0.00 (停用) 或 "
-                    f">= {MIN_ACTIVE_DEPTH_STRENGTH:.2f}，拒絕執行！"
+                    f"(0.00, {MIN_ENABLED_DEPTH_STRENGTH:.2f}) 零約束縫隙；請設為 0.00 (停用) 或 "
+                    f">= {MIN_ENABLED_DEPTH_STRENGTH:.2f}，拒絕執行！"
                 ),
             },
         )
@@ -3235,7 +3503,7 @@ def run_comfyui_global_rebuild(
         MIN_ACTIVE_END_PERCENT
         if (
             ENABLE_REAL_DEPTH_PREPROCESSOR
-            and effective_depth_strength >= MIN_ACTIVE_DEPTH_STRENGTH
+            and effective_depth_strength >= MIN_ENABLED_DEPTH_STRENGTH
         )
         else MIN_PERCENT_RATIO
     )
@@ -3246,14 +3514,20 @@ def run_comfyui_global_rebuild(
         MAX_PERCENT_RATIO,
         extra_reason="啟用 Depth ControlNet 時 end_percent 必須大於 0",
     )
+    # 與 _prepare_ipadapter_conditioning_plan() 採一致口徑：空字串或不存在路徑時不強制要求非零權重，避免 Proxy/Optional 誤報 HTTP 422
+    ipa_will_activate = bool(
+        effective_enable_ipa
+        and reference_image_path
+        and os.path.isfile(reference_image_path)
+    )
     ipa_weight_min = (
         MIN_ACTIVE_IPADAPTER_WEIGHT
-        if effective_enable_ipa
+        if ipa_will_activate
         else MIN_IPADAPTER_WEIGHT
     )
     ipa_end_min = (
         MIN_ACTIVE_IPADAPTER_END_AT
-        if effective_enable_ipa
+        if ipa_will_activate
         else MIN_PERCENT_RATIO
     )
     effective_ipa_weight = _validate_finite_float_range(
@@ -3318,13 +3592,14 @@ def run_comfyui_global_rebuild(
     # 步驟 A：以 Node ID + class_type + title 統一鎖定基礎節點契約、攔截黑名單 #1 並核驗 latent_image 接線
     base_node_inputs: Optional[Dict[str, Any]] = None
     mask_node_inputs: Optional[Dict[str, Any]] = None
+    mask_to_mask_inputs: Optional[Dict[str, Any]] = None
     ctrl_node_inputs: Optional[Dict[str, Any]] = None
     ckpt_node_inputs: Optional[Dict[str, Any]] = None
     mlsd_loader_inputs: Optional[Dict[str, Any]] = None
+    mlsd_preproc_inputs: Optional[Dict[str, Any]] = None
     mlsd_apply_inputs: Optional[Dict[str, Any]] = None
+    inpaint_encode_inputs: Optional[Dict[str, Any]] = None
     ksampler_inputs_ref: Optional[Dict[str, Any]] = None
-    inpaint_encode_verified = False
-    mlsd_preproc_verified = False
 
     for node_id, node_info in prompt_data.items():
         if not isinstance(node_info, dict):
@@ -3364,6 +3639,9 @@ def run_comfyui_global_rebuild(
             ):
                 ctrl_node_inputs = inputs
 
+        elif class_type == "ImageToMask" and nid_str == MASK_TO_MASK_NODE_ID:
+            mask_to_mask_inputs = inputs
+
         elif (
             class_type == "CheckpointLoaderSimple"
             and nid_str == CHECKPOINT_NODE_ID
@@ -3380,13 +3658,13 @@ def run_comfyui_global_rebuild(
             and nid_str == MLSD_PREPROCESSOR_NODE_ID
         ):
             inputs["resolution"] = STANDARD_CONTROLNET_RESOLUTION
-            mlsd_preproc_verified = True
+            mlsd_preproc_inputs = inputs
 
         elif (
             class_type == "VAEEncodeForInpaint"
             and nid_str == INPAINT_ENCODE_NODE_ID
         ):
-            inpaint_encode_verified = True
+            inpaint_encode_inputs = inputs
 
         elif class_type == "KSampler" and nid_str == KSAMPLER_NODE_ID:
             inputs["seed"] = seed_to_use
@@ -3400,7 +3678,7 @@ def run_comfyui_global_rebuild(
         elif (
             class_type == "ControlNetApplyAdvanced"
             and nid_str == MLSD_CONTROLNET_APPLY_NODE_ID
-            and "M-LSD" in title
+            and "Depth" not in title
         ):
             mlsd_start_pct = _validate_finite_float_range(
                 "node9.start_percent",
@@ -3422,8 +3700,7 @@ def run_comfyui_global_rebuild(
                     },
                 )
             inputs["strength"] = effective_cn_strength
-            if "end_percent" in inputs:
-                inputs["end_percent"] = effective_cn_end_pct
+            inputs["end_percent"] = effective_cn_end_pct
             mlsd_apply_inputs = inputs
             logger.info(
                 f"🔒 [覆寫合約] 動態定位 M-LSD ControlNet (Node {nid_str}) -> "
@@ -3435,6 +3712,8 @@ def run_comfyui_global_rebuild(
         missing_base_nodes.append(f"Base Image (Node {BASE_IMAGE_NODE_ID})")
     if mask_node_inputs is None:
         missing_base_nodes.append(f"Mask Image (Node {MASK_IMAGE_NODE_ID})")
+    if mask_to_mask_inputs is None:
+        missing_base_nodes.append(f"ImageToMask (Node {MASK_TO_MASK_NODE_ID})")
     if ckpt_node_inputs is None:
         missing_base_nodes.append(
             f"CheckpointLoaderSimple (Node {CHECKPOINT_NODE_ID})"
@@ -3443,7 +3722,7 @@ def run_comfyui_global_rebuild(
         missing_base_nodes.append(
             f"M-LSD ControlNetLoader (Node {MLSD_LOADER_NODE_ID})"
         )
-    if not mlsd_preproc_verified:
+    if mlsd_preproc_inputs is None:
         missing_base_nodes.append(
             f"{MLSD_PREPROCESSOR_NODE_NAME} (Node {MLSD_PREPROCESSOR_NODE_ID})"
         )
@@ -3451,7 +3730,7 @@ def run_comfyui_global_rebuild(
         missing_base_nodes.append(
             f"M-LSD ControlNetApplyAdvanced (Node {MLSD_CONTROLNET_APPLY_NODE_ID})"
         )
-    if not inpaint_encode_verified:
+    if inpaint_encode_inputs is None:
         missing_base_nodes.append(
             f"VAEEncodeForInpaint (Node {INPAINT_ENCODE_NODE_ID})"
         )
@@ -3470,24 +3749,97 @@ def run_comfyui_global_rebuild(
             detail={"error": "WORKFLOW_CONTRACT_ERROR", "message": err_msg},
         )
 
-    # 黑名單 #1 接線端硬斷言：KSampler.latent_image 必須實連 Node 10 VAEEncodeForInpaint slot 0
+    # 常駐基礎鏈路 (Node 3 / 8 / 9 / 10) 與 KSampler.latent_image 統一嚴格上游接線核驗
+    base_link_errors: List[str] = []
+    if not _is_valid_node_link(
+        mask_to_mask_inputs.get("image"),
+        MASK_IMAGE_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MASK_TO_MASK_NODE_ID}.image={mask_to_mask_inputs.get('image')} (需 [{MASK_IMAGE_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        mlsd_preproc_inputs.get("image"),
+        CONTROLNET_IMAGE_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MLSD_PREPROCESSOR_NODE_ID}.image={mlsd_preproc_inputs.get('image')} (需 [{CONTROLNET_IMAGE_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        mlsd_apply_inputs.get("positive"),
+        POSITIVE_PROMPT_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MLSD_CONTROLNET_APPLY_NODE_ID}.positive={mlsd_apply_inputs.get('positive')} (需 [{POSITIVE_PROMPT_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        mlsd_apply_inputs.get("negative"),
+        NEGATIVE_PROMPT_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MLSD_CONTROLNET_APPLY_NODE_ID}.negative={mlsd_apply_inputs.get('negative')} (需 [{NEGATIVE_PROMPT_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        mlsd_apply_inputs.get("control_net"),
+        MLSD_LOADER_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MLSD_CONTROLNET_APPLY_NODE_ID}.control_net={mlsd_apply_inputs.get('control_net')} (需 [{MLSD_LOADER_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        mlsd_apply_inputs.get("image"),
+        MLSD_PREPROCESSOR_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {MLSD_CONTROLNET_APPLY_NODE_ID}.image={mlsd_apply_inputs.get('image')} (需 [{MLSD_PREPROCESSOR_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        inpaint_encode_inputs.get("pixels"),
+        BASE_IMAGE_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {INPAINT_ENCODE_NODE_ID}.pixels={inpaint_encode_inputs.get('pixels')} (需 [{BASE_IMAGE_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        inpaint_encode_inputs.get("vae"),
+        CHECKPOINT_NODE_ID,
+        CHECKPOINT_VAE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {INPAINT_ENCODE_NODE_ID}.vae={inpaint_encode_inputs.get('vae')} (需 [{CHECKPOINT_NODE_ID!r}, {CHECKPOINT_VAE_OUTPUT_SLOT}])"
+        )
+    if not _is_valid_node_link(
+        inpaint_encode_inputs.get("mask"),
+        MASK_TO_MASK_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
+    ):
+        base_link_errors.append(
+            f"Node {INPAINT_ENCODE_NODE_ID}.mask={inpaint_encode_inputs.get('mask')} (需 [{MASK_TO_MASK_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
     ksampler_latent_link = ksampler_inputs_ref.get("latent_image")
-    ksampler_uses_inpaint_latent = (
-        isinstance(ksampler_latent_link, list)
-        and len(ksampler_latent_link) >= MIN_NODE_LINK_PARTS
-        and str(ksampler_latent_link[NODE_LINK_NODE_ID_INDEX])
-        == INPAINT_ENCODE_NODE_ID
-        and ksampler_latent_link[NODE_LINK_OUTPUT_SLOT_INDEX]
-        == DEFAULT_NODE_OUTPUT_SLOT
+    ksampler_uses_inpaint_latent = _is_valid_node_link(
+        ksampler_latent_link,
+        INPAINT_ENCODE_NODE_ID,
+        DEFAULT_NODE_OUTPUT_SLOT,
     )
     if not ksampler_uses_inpaint_latent:
+        base_link_errors.append(
+            f"KSampler.latent_image={ksampler_latent_link} (需 [{INPAINT_ENCODE_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+        )
+    if base_link_errors:
         raise HTTPException(
             status_code=HTTP_STATUS_INTERNAL_ERROR,
             detail={
                 "error": "WORKFLOW_CONTRACT_ERROR",
                 "message": (
-                    f"🚨 [防輪迴黑名單 #1 接線攔截] KSampler.latent_image={ksampler_latent_link} "
-                    f"未接線至 VAEEncodeForInpaint ([{INPAINT_ENCODE_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])！"
+                    "🚨 [常駐基礎鏈路接線契約斷裂] " + "; ".join(base_link_errors)
                 ),
             },
         )
@@ -3709,13 +4061,10 @@ def run_comfyui_global_rebuild(
         all_ipa_nodes_executed = all(
             nid in executed_set for nid in REQUIRED_IPADAPTER_EXEC_NODE_IDS
         )
-        ksampler_uses_ipa = (
-            isinstance(ksampler_model_link, list)
-            and len(ksampler_model_link) >= MIN_NODE_LINK_PARTS
-            and str(ksampler_model_link[NODE_LINK_NODE_ID_INDEX])
-            == IPADAPTER_APPLY_NODE_ID
-            and ksampler_model_link[NODE_LINK_OUTPUT_SLOT_INDEX]
-            == DEFAULT_NODE_OUTPUT_SLOT
+        ksampler_uses_ipa = _is_valid_node_link(
+            ksampler_model_link,
+            IPADAPTER_APPLY_NODE_ID,
+            DEFAULT_NODE_OUTPUT_SLOT,
         )
         historical_reference_applied = bool(
             effective_enable_ipa
@@ -3757,28 +4106,22 @@ def run_comfyui_global_rebuild(
         all_depth_nodes_executed = all(
             nid in executed_set for nid in REQUIRED_DEPTH_EXEC_NODE_IDS
         )
-        ksampler_uses_depth_pos = (
-            isinstance(ksampler_pos_link, list)
-            and len(ksampler_pos_link) >= MIN_NODE_LINK_PARTS
-            and str(ksampler_pos_link[NODE_LINK_NODE_ID_INDEX])
-            == DEPTH_APPLY_NODE_ID
-            and ksampler_pos_link[NODE_LINK_OUTPUT_SLOT_INDEX]
-            == POSITIVE_COND_OUTPUT_SLOT
+        ksampler_uses_depth_pos = _is_valid_node_link(
+            ksampler_pos_link,
+            DEPTH_APPLY_NODE_ID,
+            POSITIVE_COND_OUTPUT_SLOT,
         )
-        ksampler_uses_depth_neg = (
-            isinstance(ksampler_neg_link, list)
-            and len(ksampler_neg_link) >= MIN_NODE_LINK_PARTS
-            and str(ksampler_neg_link[NODE_LINK_NODE_ID_INDEX])
-            == DEPTH_APPLY_NODE_ID
-            and ksampler_neg_link[NODE_LINK_OUTPUT_SLOT_INDEX]
-            == NEGATIVE_COND_OUTPUT_SLOT
+        ksampler_uses_depth_neg = _is_valid_node_link(
+            ksampler_neg_link,
+            DEPTH_APPLY_NODE_ID,
+            NEGATIVE_COND_OUTPUT_SLOT,
         )
         ksampler_uses_depth = ksampler_uses_depth_pos and ksampler_uses_depth_neg
         depth_control_applied = bool(
             ENABLE_REAL_DEPTH_PREPROCESSOR
             and depth_configured
             and depth_img_name is not None
-            and effective_depth_strength >= MIN_ACTIVE_DEPTH_STRENGTH
+            and effective_depth_strength >= MIN_ENABLED_DEPTH_STRENGTH
             and effective_depth_end_pct >= MIN_ACTIVE_END_PERCENT
             and ksampler_uses_depth
             and exec_status_str == COMFYUI_EXEC_STATUS_SUCCESS
@@ -3886,14 +4229,20 @@ def _touch_prompt_activity(
     prompt_id: str,
     mark_progress: bool = False,
     mark_ws_disconnected: bool = False,
+    mark_running: bool = False,
 ) -> None:
-    """更新受控任務最新活躍時間戳與進度/連線狀態，供佇列停滯偵測器精準區分正常推論與卡死任務。"""
+    """更新受控任務最新活躍時間戳與進度/連線/執行起始狀態，供佇列停滯偵測器精準區分正常推論與卡死任務。"""
+    now = time.monotonic()
     with _COMFYUI_TRACKED_STATE_LOCK:
         entry = _IN_FLIGHT_OUR_PROMPTS.get(prompt_id)
         if entry is not None:
-            entry["last_activity_ts"] = time.monotonic()
+            entry["last_activity_ts"] = now
+            if mark_running and entry.get("running_since_ts") is None:
+                entry["running_since_ts"] = now
             if mark_progress:
                 entry["has_progress_events"] = True
+                if entry.get("running_since_ts") is None:
+                    entry["running_since_ts"] = now
             if mark_ws_disconnected:
                 entry["ws_disconnected"] = True
 
@@ -3985,6 +4334,7 @@ def _drain_websocket_node_events(
                 msg_type == WS_EVENT_EXECUTION_CACHED
                 and data.get("prompt_id") == prompt_id
             ):
+                _touch_prompt_activity(prompt_id, mark_running=True)
                 cached_list = data.get("nodes")
                 if isinstance(cached_list, list):
                     for cached_nid in cached_list:
@@ -3994,6 +4344,7 @@ def _drain_websocket_node_events(
                 msg_type == WS_EVENT_EXECUTING
                 and data.get("prompt_id") == prompt_id
             ):
+                _touch_prompt_activity(prompt_id, mark_running=True)
                 exec_nid = data.get("node")
                 if exec_nid is None:
                     execution_finished = True
@@ -4004,6 +4355,7 @@ def _drain_websocket_node_events(
                 msg_type == WS_EVENT_EXECUTED
                 and data.get("prompt_id") == prompt_id
             ):
+                _touch_prompt_activity(prompt_id, mark_running=True)
                 exec_nid = data.get("node")
                 if exec_nid is not None:
                     executed_nodes.add(str(exec_nid))
@@ -4057,6 +4409,7 @@ def _execute_comfyui_workflow(
     marked_locked = False
     history_confirmed = False
     node_execution_failed = False
+    workflow_aborted = False
 
     try:
         ws = create_connection(
@@ -4123,11 +4476,27 @@ def _execute_comfyui_workflow(
 
             submit_ts = time.monotonic()
             deadline = submit_ts + float(timeout_sec)
+            is_depth_task = (
+                caller_label == "extract_real_scene_depth_map"
+                or caller_label.startswith("extract_real_scene_depth_map:")
+            )
+            expected_duration = min(
+                float(timeout_sec),
+                ESTIMATED_TYPICAL_DEPTH_SEC
+                if is_depth_task
+                else ESTIMATED_TYPICAL_WORKFLOW_SEC,
+            )
             with _COMFYUI_TRACKED_STATE_LOCK:
+                # 提交當下若系統已有其他受控任務正在進行或排隊中，主動標記 was_pending=True，
+                # 避免期間無人詢檢、任務於排隊逾 120s 後剛轉入 RUNNING 時遭誤殺
+                queued_behind_existing = bool(_IN_FLIGHT_OUR_PROMPTS)
                 _IN_FLIGHT_OUR_PROMPTS[prompt_id] = {
                     "submitted_ts": submit_ts,
                     "deadline_ts": deadline,
                     "last_activity_ts": submit_ts,
+                    "running_since_ts": None,
+                    "was_pending": queued_behind_existing,
+                    "expected_duration_sec": expected_duration,
                     "has_progress_events": False,
                     "ws_disconnected": False,
                 }
@@ -4296,15 +4665,21 @@ def _execute_comfyui_workflow(
                                 f"(completed=True, status={exec_status_str}): {safe_msgs}"
                             )
 
+                        resolved_img = hist_image_info or ws_image_info
                         history_completed_ok = is_completed and (
                             exec_status_str == COMFYUI_EXEC_STATUS_SUCCESS
                             or (
                                 exec_status_str == COMFYUI_EXEC_STATUS_UNKNOWN
-                                and hist_image_info is not None
+                                and resolved_img is not None
                             )
                         )
+                        if is_completed and not history_completed_ok:
+                            raise RuntimeError(
+                                f"ComfyUI 任務 {prompt_id} 已標記完成 (completed=True, "
+                                f"status={exec_status_str})，但目標 SaveImage 節點 "
+                                f"(Node {target_node_id}) 未輸出影像 (outputs_keys={list(outputs.keys())})"
+                            )
                         if history_completed_ok:
-                            resolved_img = hist_image_info or ws_image_info
                             if resolved_img is None:
                                 raise RuntimeError(
                                     f"ComfyUI 任務 {prompt_id} 已完成 (completed={is_completed}, "
@@ -4434,22 +4809,38 @@ def _execute_comfyui_workflow(
             verify_source,
         )
 
-    except ComfyUINodeExecutionError:
-        node_execution_failed = True
+    except (ComfyUINodeExecutionError, RuntimeError) as exec_abort_err:
+        if isinstance(exec_abort_err, ComfyUINodeExecutionError):
+            node_execution_failed = True
+        else:
+            workflow_aborted = True
+        if registered_in_flight and prompt_id and not marked_locked:
+            try:
+                exited_cleanly = _wait_for_prompt_queue_exit(prompt_id)
+            except Exception as exit_err:
+                exited_cleanly = False
+                logger.debug(
+                    f"等待異常任務 {prompt_id} 離開 ComfyUI 佇列略過: "
+                    f"{_sanitize_sensitive_log_text(exit_err)}"
+                )
+            if not exited_cleanly:
+                with _COMFYUI_TRACKED_STATE_LOCK:
+                    _KNOWN_LOCKED_PROMPT_IDS.add(prompt_id)
+                marked_locked = True
+                raise ComfyUIThreadLockedError(
+                    f"異常任務 {prompt_id} 逾 {POST_COMPLETE_QUEUE_SETTLE_TIMEOUT_SEC:.0f}s 仍滯留於 ComfyUI 佇列，"
+                    f"已鎖定保護避免誤刪執行中輸入檔與備援衝突 (原錯誤: {_sanitize_sensitive_log_text(exec_abort_err)})"
+                ) from exec_abort_err
         raise
     finally:
         if registered_in_flight and prompt_id:
-            if node_execution_failed and not marked_locked:
-                try:
-                    _wait_for_prompt_queue_exit(prompt_id)
-                except Exception as exit_err:
-                    logger.debug(
-                        f"等待失敗任務 {prompt_id} 離開 ComfyUI 佇列略過: "
-                        f"{_sanitize_sensitive_log_text(exit_err)}"
-                    )
             with _COMFYUI_TRACKED_STATE_LOCK:
                 _IN_FLIGHT_OUR_PROMPTS.pop(prompt_id, None)
-                if history_confirmed or node_execution_failed:
+                if (
+                    history_confirmed
+                    or node_execution_failed
+                    or workflow_aborted
+                ) and not marked_locked:
                     _RECENTLY_COMPLETED_PROMPT_IDS[prompt_id] = (
                         time.monotonic() + RECENTLY_COMPLETED_GRACE_SEC
                     )
