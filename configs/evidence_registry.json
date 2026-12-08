@@ -1,5 +1,5 @@
 {
-  "version": "v10.5.6_phase1_structured_entities",
+  "version": "v10.5.7_phase1_structured_entities",
   "evidence_cards": [
     {
       "evidence_ref_id": "EVID_HK_CWB_1960S_01",
@@ -44,10 +44,10 @@
         "STREET_CORRIDOR": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1960s Kodachrome daylight street photograph, warm sunlit ochre and beige concrete facades, vibrant vermilion-red, gold, and cobalt-blue vertical calligraphy shop signs, olive-green and cream double-decker tram, red and cream buses",
-      "verified_architectural_features": "5-story 1960s Hong Kong concrete Tong Lau buildings with balconies, ground-floor shopfront awnings, vertical Chinese signs",
-      "verified_vehicle_features": "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans",
+      "verified_architectural_features": "5-story 1960s Hong Kong concrete Tong Lau with balconies, shopfront awnings, vertical Chinese signs",
+      "verified_vehicle_features": "asphalt street with tram tracks, green double-decker tram, red-cream CMB bus, classic sedans",
       "verified_pedestrian_features": "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam",
-      "verified_street_features": "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
+      "verified_street_features": "asphalt street with tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
     },
     {
       "evidence_ref_id": "EVID_NYC_TSQ_1970S_01",
@@ -89,7 +89,7 @@
         "STREET_CORRIDOR": "REPLACE"
       },
       "verified_color_palette_prompt": "full-color 1972 Kodachrome archival street photograph, natural daylight illumination, warm ruby-red, amber-gold, and classic painted theatre marquees, brownstone and buff brick masonry facades, bright chrome-bumper yellow taxicabs",
-      "verified_architectural_features": "1970s Times Square masonry buildings with hand-painted movie billboards, SONY and Coca-Cola wedge signs, theatre marquees",
+      "verified_architectural_features": "1970s Times Square masonry buildings, painted movie billboards, SONY and Coca-Cola signs, theatre marquees",
       "verified_vehicle_features": "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans",
       "verified_pedestrian_features": "bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats",
       "verified_street_features": "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans, bustling crosswalk crowds of New York pedestrians in 1970s flared trousers and trench coats"

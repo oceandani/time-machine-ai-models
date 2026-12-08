@@ -1,14 +1,17 @@
+import asyncio
 import hashlib
 import io
 import json
 import os
 import re
+import threading
 import uuid
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from dotenv import load_dotenv
+from fastapi import HTTPException
 from google import genai
 from google.genai import types
 from PIL import Image
@@ -18,7 +21,10 @@ from core.logging import logger
 from services.inference_service import (
     DEFAULT_IPADAPTER_END_AT,
     DEFAULT_IPADAPTER_WEIGHT,
+    HTTP_STATUS_SERVICE_UNAVAILABLE,
+    HTTP_STATUS_UNPROCESSABLE_ENTITY,
     PIPELINE_VERSION_TAG,
+    _sanitize_sensitive_log_text,
 )
 
 load_dotenv()
@@ -26,7 +32,6 @@ load_dotenv()
 # ==============================================================================
 # 1. 系統常數、單一來源版本標籤與 main.py 啟動自檢相容全域變數 (零硬數值散落)
 # ==============================================================================
-VLM_TEMPERATURE = 0.1
 VLM_PLANNER_TEMPERATURE = 0.1
 VLM_AUDITOR_TEMPERATURE = 0.05
 
@@ -37,7 +42,7 @@ COT_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_cot_geometric"
 PLAN_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_scene_change_graph"
 QA_SCHEMA_VERSION = f"{PIPELINE_VERSION_TAG}_tri_modal_auditor"
 
-DEFAULT_EVIDENCE_SAMPLE_DIR = "/Users/danielee/Downloads/era project test sample"
+DEFAULT_EVIDENCE_SAMPLE_DIR = os.path.join(BASE_DIR, "samples")
 EVIDENCE_REGISTRY_JSON_PATH = os.path.join(
     CONFIG_DIR, "evidence_registry.json"
 )
@@ -68,13 +73,8 @@ HISTORICAL_FILENAME_MARKERS = (
     "歷史",
     "昔日",
 )
+MODERN_YEAR_REGEX_PATTERN = r"(?<!\d)20\d{2}(?!\d)"
 MODERN_FILENAME_EXCLUSIONS = (
-    "2010",
-    "2015",
-    "2020",
-    "2024",
-    "2025",
-    "2026",
     "modern",
     "now",
     "temp_input",
@@ -109,6 +109,7 @@ REF_SCORE_FULL_COLOR_BONUS = 10
 HSV_SATURATION_CHANNEL_INDEX = 1
 MONOCHROME_SATURATION_THRESHOLD = 18.0
 DAYLIGHT_LUMINANCE_THRESHOLD = 92.0
+NIGHT_OVEREXPOSED_LUMA_THRESHOLD = 155.0
 DEFAULT_NEUTRAL_LUMA = 128.0
 LUMA_ROUND_DIGITS = 1
 SCORE_ROUND_DIGITS = 2
@@ -118,6 +119,8 @@ DEFAULT_PRIMARY_ENV_MODEL = "gemini-flash-latest"
 FALLBACK_GEMINI_MODELS = ("gemini-flash-latest", "gemini-flash-lite-latest")
 MODEL_PRIORITY_PRIMARY = 0
 MODEL_PRIORITY_LITE = 1
+GEMINI_REQUEST_TIMEOUT_SEC = 60.0
+GEMINI_MODELS_LIST_TIMEOUT_SEC = 15.0
 
 ACTIVE_MODEL: Optional[str] = None
 CANDIDATE_MODELS_QUEUE: List[str] = []
@@ -126,6 +129,10 @@ DEAD_MODELS_BLACKLIST: Set[str] = {
     "gemini-2.0-flash",
     "gemini-2.0-flash-exp",
 }
+_MODEL_QUEUE_LOCK = threading.Lock()
+_EVIDENCE_REGISTRY_LOCK = threading.Lock()
+_EVIDENCE_REGISTRY_INITIALIZED: bool = False
+_EVIDENCE_REGISTRY_CACHE: Optional[List[Dict[str, Any]]] = None
 
 RATIO_MIN = 0.0
 RATIO_MAX = 1.0
@@ -146,11 +153,8 @@ VP_X_MAX_CLAMP = 0.72
 VP_Y_MIN_CLAMP = 0.35
 VP_Y_MAX_CLAMP = 0.85
 
-ARCH_HEIGHT_MIN_CLAMP = 0.35
-ARCH_HEIGHT_MAX_CLAMP = 0.90
 LOW_RISE_MAX_HEIGHT_CAP = 0.44
 DEFAULT_LOW_RISE_MAX_STORIES = 7
-MAX_LOW_RISE_STORIES = DEFAULT_LOW_RISE_MAX_STORIES
 CWB_HISTORICAL_MAX_STORIES = 6
 WATERFRONT_HISTORICAL_MAX_STORIES = 6
 DEFAULT_CANYON_MAX_STORIES = 45
@@ -164,8 +168,6 @@ DEFAULT_TALLEST_BUILDING_BBOX = (0.0, 0.5, 1.0, 0.9)
 
 # 單點透視動態對稱走廊與動態路緣線常數 (由 compute_corridor_x_bounds / compute_road_top_y_ratio 跨模組共用)
 PERSPECTIVE_OUTER_ROOF_Y_RATIO = 0.42
-PERSPECTIVE_INNER_CORRIDOR_X_LEFT = 0.34
-PERSPECTIVE_INNER_CORRIDOR_X_RIGHT = 0.66
 CORRIDOR_HALF_SPAN_X = 0.14
 MIN_CORRIDOR_X_LEFT_BOUND = 0.20
 MAX_CORRIDOR_X_LEFT_BOUND = 0.52
@@ -179,18 +181,21 @@ ROAD_TOP_Y_MAX_CLAMP = 0.76
 VP_TO_ROAD_Y_OFFSET = 0.06
 MIN_FACADE_VERTICAL_SPAN = 0.14
 
-# 都會峽谷與公園摩天樓模式 (KEEP_CANYON_MASS) 無重疊互補幾何常數
+# 都會峽谷、開闊公園天際線與空地建築還原模式無重疊互補幾何常數
 CANYON_SKY_SIDE_Y_BOTTOM = 0.42
 CANYON_CENTRAL_Y_TOP = 0.16
 CANYON_TOWER_HALF_SPAN_X = 0.06
 CANYON_MIN_ARCH_HEIGHT_RATIO = 0.85
 CANYON_MIN_SKY_VISIBILITY_RATIO = 0.10
+EXTRUDE_ROOF_MIN_Y_RATIO = 0.28
+OPEN_SKYLINE_MIN_TOP_Y_RATIO = 0.22
 
 # 填海/水岸船塢模式 (DEMOLISH_TO_WATER_LEVEL) 無重疊分層常數
 WATERFRONT_SKY_Y_BOTTOM = 0.24
-WATERFRONT_RIDGE_Y_BOTTOM = 0.36
 WATERFRONT_WATER_Y_TOP = 0.52
-WATERFRONT_SHORE_X_SPAN = 0.30
+WATERFRONT_RIDGE_VERTICAL_SPAN = 0.16
+WATERFRONT_SKY_MIN_Y_BOTTOM = 0.14
+WATERFRONT_RIDGELINE_BAND_SPAN = 0.12
 
 DEFAULT_VANISHING_POINT_X = 0.48
 DEFAULT_VANISHING_POINT_Y = 0.64
@@ -262,7 +267,9 @@ try:
         else genai.Client(http_options={"api_version": "v1beta"})
     )
 except Exception as e:
-    logger.error(f"🚨 Gemini SDK 初始化失敗，請檢查環境變數: {e}")
+    logger.error(
+        f"🚨 Gemini SDK 初始化失敗，請檢查環境變數: {_sanitize_sensitive_log_text(e)}"
+    )
     client = None
 
 
@@ -271,12 +278,18 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
         "VLM_MODEL_NAME", DEFAULT_PRIMARY_ENV_MODEL
     )
     seed_candidates = [primary_env_model, *FALLBACK_GEMINI_MODELS]
+    with _MODEL_QUEUE_LOCK:
+        dead_snapshot = set(DEAD_MODELS_BLACKLIST)
 
     discovered_models: List[str] = []
     active_client = api_client or client
     if active_client is not None:
         try:
-            for m in active_client.models.list():
+            listed_models = await asyncio.wait_for(
+                asyncio.to_thread(lambda: list(active_client.models.list())),
+                timeout=GEMINI_MODELS_LIST_TIMEOUT_SEC,
+            )
+            for m in listed_models:
                 raw_name = getattr(m, "name", "") or ""
                 short_name = (
                     raw_name.split("/")[LAST_ITEM_INDEX]
@@ -287,7 +300,7 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
                 if (
                     short_name.startswith("gemini-")
                     and "flash" in short_name
-                    and short_name not in DEAD_MODELS_BLACKLIST
+                    and short_name not in dead_snapshot
                     and "tts" not in short_name
                     and "image" not in short_name
                     and "audio" not in short_name
@@ -297,7 +310,9 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
                     if len(discovered_models) >= MAX_DYNAMIC_DISCOVERED_MODELS:
                         break
         except Exception as e:
-            logger.debug(f"動態查詢模型清單略過，使用預設候選佇列: {e}")
+            logger.debug(
+                f"動態查詢模型清單略過，使用預設候選佇列: {_sanitize_sensitive_log_text(e)}"
+            )
 
     ordered_queue: List[str] = []
     seen = set()
@@ -305,7 +320,7 @@ async def get_candidate_models(api_client: Any = None) -> List[str]:
         if (
             model_name
             and model_name not in seen
-            and model_name not in DEAD_MODELS_BLACKLIST
+            and model_name not in dead_snapshot
         ):
             seen.add(model_name)
             ordered_queue.append(model_name)
@@ -534,16 +549,16 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "olive-green and cream double-decker tram, red and cream buses"
         ),
         "verified_architectural_features": (
-            "5-story 1960s Hong Kong concrete Tong Lau buildings with balconies, ground-floor shopfront awnings, vertical Chinese signs"
+            "5-story 1960s Hong Kong concrete Tong Lau with balconies, shopfront awnings, vertical Chinese signs"
         ),
         "verified_vehicle_features": (
-            "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans"
+            "asphalt street with tram tracks, green double-decker tram, red-cream CMB bus, classic sedans"
         ),
         "verified_pedestrian_features": (
             "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
         ),
         "verified_street_features": (
-            "asphalt street with steel tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, "
+            "asphalt street with tram tracks, green double-decker tram, red-cream CMB bus, classic sedans, "
             "Hong Kong pedestrians on sidewalks in 1960s collared shirts, trousers, and cheongsam"
         ),
     },
@@ -585,7 +600,7 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
             "amber-gold, and classic painted theatre marquees, brownstone and buff brick masonry facades, bright chrome-bumper yellow taxicabs"
         ),
         "verified_architectural_features": (
-            "1970s Times Square masonry buildings with hand-painted movie billboards, SONY and Coca-Cola wedge signs, theatre marquees"
+            "1970s Times Square masonry buildings, painted movie billboards, SONY and Coca-Cola signs, theatre marquees"
         ),
         "verified_vehicle_features": (
             "Broadway asphalt intersection with boxy 1970s chrome-bumper yellow Checker taxicabs and vintage American sedans"
@@ -710,21 +725,58 @@ DEFAULT_PHASE1_EVIDENCE_CARDS: List[Dict[str, Any]] = [
 ]
 
 
-def _ensure_evidence_registry_on_disk() -> List[Dict[str, Any]]:
+def _safe_int(val: Any, default: int) -> int:
+    """安全整數轉換：防範 dict.get 鍵存在但值為 None 或非數值時拋出 TypeError。"""
+    if val is None or isinstance(val, bool):
+        return default
     try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        needs_write = True
-        if os.path.exists(EVIDENCE_REGISTRY_JSON_PATH):
-            with open(EVIDENCE_REGISTRY_JSON_PATH, "r", encoding="utf-8") as f:
-                existing_data = json.load(f)
-            if existing_data.get("version") == EVIDENCE_REGISTRY_VERSION:
-                needs_write = False
-                return existing_data.get(
-                    "evidence_cards", DEFAULT_PHASE1_EVIDENCE_CARDS
-                )
+        return int(val)
+    except (ValueError, TypeError):
+        return default
 
-        if needs_write:
-            with open(EVIDENCE_REGISTRY_JSON_PATH, "w", encoding="utf-8") as f:
+
+def _safe_float(val: Any, default: float) -> float:
+    """安全浮點數轉換：防範 dict.get 鍵存在但值為 None 或非數值時拋出 TypeError。"""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _ensure_evidence_registry_on_disk() -> List[Dict[str, Any]]:
+    global _EVIDENCE_REGISTRY_INITIALIZED, _EVIDENCE_REGISTRY_CACHE
+    if _EVIDENCE_REGISTRY_INITIALIZED and _EVIDENCE_REGISTRY_CACHE is not None:
+        return _EVIDENCE_REGISTRY_CACHE
+
+    with _EVIDENCE_REGISTRY_LOCK:
+        if (
+            _EVIDENCE_REGISTRY_INITIALIZED
+            and _EVIDENCE_REGISTRY_CACHE is not None
+        ):
+            return _EVIDENCE_REGISTRY_CACHE
+        tmp_path: Optional[str] = None
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            if os.path.exists(EVIDENCE_REGISTRY_JSON_PATH):
+                with open(
+                    EVIDENCE_REGISTRY_JSON_PATH, "r", encoding="utf-8"
+                ) as f:
+                    existing_data = json.load(f)
+                if existing_data.get("version") == EVIDENCE_REGISTRY_VERSION:
+                    cards = existing_data.get(
+                        "evidence_cards", DEFAULT_PHASE1_EVIDENCE_CARDS
+                    )
+                    _EVIDENCE_REGISTRY_CACHE = cards
+                    _EVIDENCE_REGISTRY_INITIALIZED = True
+                    return cards
+
+            tmp_path = (
+                f"{EVIDENCE_REGISTRY_JSON_PATH}."
+                f"{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
                         "version": EVIDENCE_REGISTRY_VERSION,
@@ -734,10 +786,22 @@ def _ensure_evidence_registry_on_disk() -> List[Dict[str, Any]]:
                     ensure_ascii=False,
                     indent=2,
                 )
-        return DEFAULT_PHASE1_EVIDENCE_CARDS
-    except Exception as e:
-        logger.warning(f"讀寫 evidence_registry.json 略過，使用內建證據集: {e}")
-        return DEFAULT_PHASE1_EVIDENCE_CARDS
+            os.replace(tmp_path, EVIDENCE_REGISTRY_JSON_PATH)
+            tmp_path = None
+            _EVIDENCE_REGISTRY_CACHE = DEFAULT_PHASE1_EVIDENCE_CARDS
+            _EVIDENCE_REGISTRY_INITIALIZED = True
+            return DEFAULT_PHASE1_EVIDENCE_CARDS
+        except Exception as e:
+            logger.warning(
+                f"讀寫 evidence_registry.json 略過，使用內建證據集: {_sanitize_sensitive_log_text(e)}"
+            )
+            return DEFAULT_PHASE1_EVIDENCE_CARDS
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def _measure_mean_hsv_saturation(image_bytes: bytes) -> Optional[float]:
@@ -747,7 +811,10 @@ def _measure_mean_hsv_saturation(image_bytes: bytes) -> Optional[float]:
             hsv_img = img.convert("HSV")
             sat_channel = np.array(hsv_img)[:, :, HSV_SATURATION_CHANNEL_INDEX]
             return round(float(np.mean(sat_channel)), LUMA_ROUND_DIGITS)
-    except Exception:
+    except Exception as e:
+        logger.warning(
+            f"⚠️ 解析影像 HSV 飽和度失敗，回傳 None: {_sanitize_sensitive_log_text(e)}"
+        )
         return None
 
 
@@ -759,8 +826,10 @@ def _is_monochrome_image(image_bytes: bytes) -> bool:
     return mean_sat < MONOCHROME_SATURATION_THRESHOLD
 
 
-def _detect_daylight_illumination(image_bytes: bytes) -> Tuple[float, bool]:
-    """量測用戶輸入原圖之整體明度 (Luma)，若為日間照片則啟動日間光照守恆模式。"""
+def _detect_daylight_illumination(
+    image_bytes: bytes,
+) -> Tuple[Optional[float], Optional[bool]]:
+    """量測影像整體明度 (Luma) 與日間判定；解碼失敗時回傳 (None, None)，嚴禁偽造數值。"""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             gray_arr = np.array(img.convert("L"), dtype=np.float32)
@@ -768,8 +837,12 @@ def _detect_daylight_illumination(image_bytes: bytes) -> Tuple[float, bool]:
             return round(mean_luma, LUMA_ROUND_DIGITS), (
                 mean_luma >= DAYLIGHT_LUMINANCE_THRESHOLD
             )
-    except Exception:
-        return DEFAULT_NEUTRAL_LUMA, True
+    except Exception as e:
+        logger.warning(
+            f"⚠️ 解析影像明度 (Luma) 失敗，回傳 (None, None) 供上游顯式攔截: "
+            f"{_sanitize_sensitive_log_text(e)}"
+        )
+        return None, None
 
 
 def _extract_era_query_spec(
@@ -818,11 +891,10 @@ def _score_candidate_reference_file(
     era_aliases: Tuple[str, ...],
     is_mono: bool,
 ) -> int:
-    """為樣本庫候選歷史舊照計算「地點＋目標年代精準度＋全彩優先」綜合評分 (黑名單 #5)。"""
+    """為樣本庫候選歷史舊照計算「地點 AND 目標年代相容＋全彩優先」綜合評分 (黑名單 #5)。"""
     if not any(lk in fname_lower for lk in card_loc_kws):
         return ZERO_COUNT
 
-    score = REF_SCORE_LOCATION_MATCH
     file_years = [int(y) for y in re.findall(YEAR_FOUR_DIGIT_PATTERN, fname_lower)]
     decade_matched = False
 
@@ -834,7 +906,10 @@ def _score_candidate_reference_file(
             decade_matched = True
         elif any(alias in fname_lower for alias in era_aliases):
             decade_matched = True
+        if not decade_matched:
+            return ZERO_COUNT
 
+    score = REF_SCORE_LOCATION_MATCH
     if decade_matched:
         score += REF_SCORE_DECADE_MATCH
     if exact_year is not None and exact_year in file_years:
@@ -859,19 +934,20 @@ def retrieve_historical_evidence_context(
     loc_lower = (location or "").lower()
     exact_year, target_decade, era_aliases = _extract_era_query_spec(year)
 
-    # 1. 地點 + 年代雙重計分匹配最佳證據卡
+    # 1. 地點 AND 目標年代相容雙重檢核匹配最佳證據卡（錯年代禁止硬套，強制降級 Proxy）
     matched_card: Optional[Dict[str, Any]] = None
     best_card_score = ZERO_COUNT
     for card in cards:
         loc_kws = [k.lower() for k in card.get("location_keywords", [])]
         if not any(kw in loc_lower for kw in loc_kws):
             continue
-        c_score = CARD_SCORE_LOCATION_MATCH
         era_kws = [e.lower() for e in card.get("era_keywords", [])]
-        if target_decade is not None and any(
-            alias in era_kws for alias in era_aliases
-        ):
-            c_score += CARD_SCORE_ERA_MATCH
+        if target_decade is not None:
+            if not any(alias in era_kws for alias in era_aliases):
+                continue
+            c_score = CARD_SCORE_LOCATION_MATCH + CARD_SCORE_ERA_MATCH
+        else:
+            c_score = CARD_SCORE_LOCATION_MATCH
         if c_score > best_card_score:
             best_card_score = c_score
             matched_card = card
@@ -894,25 +970,14 @@ def retrieve_historical_evidence_context(
             "height_to_street_width_ratio": DEFAULT_HISTORICAL_CEILING_RATIO,
             "ipadapter_weight": DEFAULT_IPADAPTER_WEIGHT,
             "ipadapter_end_at": DEFAULT_IPADAPTER_END_AT,
-            "required_policy_matrix": {
-                "perspective_policy": "LOCK_STREET_CORRIDOR",
-                "vertical_mass_policy": "TRUNCATE_TO_LOW_RISE",
-                "surface_topo_policy": "VERNACULAR_FACADE_SIGNAGE",
-                "backdrop_sky_policy": "RELEASE_UPPER_SKY",
-            },
+            "required_policy_matrix": {},
             "conjugate_landmarks": [
                 "Primary street corridor vanishing point",
                 "Adjacent building setback baselines",
             ],
-            "operator_mapping_rules": {
-                "SKY_CANVAS": "DEMOLISH",
-                "CENTRAL_BACKDROP": "REPLACE",
-                "LEFT_FACADE": "REPLACE",
-                "RIGHT_FACADE": "REPLACE",
-                "STREET_CORRIDOR": "REPLACE",
-            },
+            "operator_mapping_rules": {},
             "verified_color_palette_prompt": f"full-color {year} Kodachrome archival photograph, natural daylight, authentic period material colors",
-            "verified_architectural_features": f"{year} {location} regional low-rise vernacular buildings with shopfronts and period signage",
+            "verified_architectural_features": f"{year} {location} regional historical architecture with period storefronts and signage",
             "verified_vehicle_features": proxy_vehicle_desc,
             "verified_pedestrian_features": proxy_pedestrian_desc,
             "verified_street_features": f"{proxy_vehicle_desc}, {proxy_pedestrian_desc}",
@@ -924,6 +989,12 @@ def retrieve_historical_evidence_context(
     matched_ref_image_path: Optional[str] = None
     matched_ref_image_bytes: Optional[bytes] = None
     best_ref_score = ZERO_COUNT
+    best_color_ref_score = ZERO_COUNT
+    min_color_ref_score = (
+        REF_SCORE_LOCATION_MATCH + REF_SCORE_DECADE_MATCH
+        if target_decade is not None
+        else REF_SCORE_LOCATION_MATCH
+    )
     fallback_color_ref_bytes: Optional[bytes] = None
     fallback_color_ref_name: Optional[str] = None
 
@@ -938,7 +1009,9 @@ def retrieve_historical_evidence_context(
                 discovered_sample_files.append(fname)
 
                 fname_lower = fname.lower()
-                if any(ex in fname_lower for ex in MODERN_FILENAME_EXCLUSIONS):
+                if re.search(MODERN_YEAR_REGEX_PATTERN, fname_lower) or any(
+                    ex in fname_lower for ex in MODERN_FILENAME_EXCLUSIONS
+                ):
                     continue
                 has_hist_marker = any(
                     m in fname_lower for m in HISTORICAL_FILENAME_MARKERS
@@ -952,10 +1025,6 @@ def retrieve_historical_evidence_context(
                     continue
 
                 is_mono = _is_monochrome_image(f_bytes)
-                if not is_mono and fallback_color_ref_bytes is None:
-                    fallback_color_ref_bytes = f_bytes
-                    fallback_color_ref_name = fname
-
                 candidate_score = _score_candidate_reference_file(
                     fname_lower=fname_lower,
                     card_loc_kws=card_loc_kws,
@@ -968,8 +1037,18 @@ def retrieve_historical_evidence_context(
                     best_ref_score = candidate_score
                     matched_ref_image_path = full_path
                     matched_ref_image_bytes = f_bytes
+                if (
+                    not is_mono
+                    and candidate_score >= min_color_ref_score
+                    and candidate_score > best_color_ref_score
+                ):
+                    best_color_ref_score = candidate_score
+                    fallback_color_ref_bytes = f_bytes
+                    fallback_color_ref_name = fname
         except Exception as e:
-            logger.warning(f"掃描樣本目錄 {sample_dir} 時發生非致命異常: {e}")
+            logger.warning(
+                f"掃描樣本目錄 {sample_dir} 時發生非致命異常: {_sanitize_sensitive_log_text(e)}"
+            )
 
     ref_is_monochrome = (
         _is_monochrome_image(matched_ref_image_bytes)
@@ -978,7 +1057,11 @@ def retrieve_historical_evidence_context(
     )
     color_ref_bytes = (
         matched_ref_image_bytes
-        if (matched_ref_image_bytes is not None and not ref_is_monochrome)
+        if (
+            matched_ref_image_bytes is not None
+            and not ref_is_monochrome
+            and best_ref_score >= min_color_ref_score
+        )
         else fallback_color_ref_bytes
     )
 
@@ -987,11 +1070,16 @@ def retrieve_historical_evidence_context(
         if matched_ref_image_path
         else f"結構化證據卡 + 懷舊彩色色譜 ({fallback_color_ref_name or '內建色票'})"
     )
+    daylight_mode_label = (
+        "影像明度解碼失敗"
+        if input_is_daylight is None
+        else ("日間守恆模式" if input_is_daylight else "原圖低光/夜間模式")
+    )
     logger.info(
         f"📚 [Stage 1 歷史證據模態] 樣本庫: '{sample_dir}' (共 {len(discovered_sample_files)} 檔) | "
         f"請求年代: {year} (目標10年代={target_decade}) | "
         f"證據卡: {matched_card['evidence_ref_id']} | 匹配參考源: {ref_label} | "
-        f"原圖明度: {input_luma} ({'日間守恆模式' if input_is_daylight else '原圖低光模式'})"
+        f"原圖明度: {input_luma} ({daylight_mode_label})"
     )
 
     return {
@@ -1179,6 +1267,10 @@ class DualTrackQAResponse(BaseModel):
     scene_identity_audit: SceneIdentityAudit
     track1_audit: Track1VisualConsistencyAudit
     track2_audit: Track2HistoricalEvidenceAudit
+    modern_artifact_zones: List[str] = Field(
+        default_factory=list,
+        description="Exact topological zone names where modern_artifacts_detected actually appear. Never include clean zones such as SKY_CANVAS unless a modern artifact is physically inside that zone.",
+    )
     overall_pass: bool
     primary_defect_zone: str
     failed_region_ids: List[str]
@@ -1451,6 +1543,43 @@ def _apply_polygon_and_sync_fields(
     contract["bbox"] = bbox_xyxy
 
 
+def compute_waterfront_y_bounds(
+    vp_y: float,
+    has_locked_ridgeline: bool = False,
+) -> Tuple[float, float, float]:
+    """
+    單一真實來源：依實測消失點 vp_y 計算水岸填海模式之 (sky_bottom_y, ridge_y, water_y)，
+    供 _build_perspective_aligned_polygon 與 _sanitize_and_enrich_plan 共用。
+    """
+    clamped_vp_y = max(VP_Y_MIN_CLAMP, min(VP_Y_MAX_CLAMP, float(vp_y)))
+    water_y = round(
+        max(
+            WATERFRONT_WATER_Y_TOP - MIN_RATIO_SPAN,
+            min(ROAD_TOP_Y_MAX_CLAMP, clamped_vp_y),
+        ),
+        RATIO_ROUND_DIGITS,
+    )
+    ridge_y = round(
+        max(
+            WATERFRONT_SKY_Y_BOTTOM + MIN_RATIO_SPAN,
+            water_y - WATERFRONT_RIDGE_VERTICAL_SPAN,
+        ),
+        RATIO_ROUND_DIGITS,
+    )
+    sky_bottom_y = (
+        round(
+            max(
+                WATERFRONT_SKY_MIN_Y_BOTTOM,
+                ridge_y - WATERFRONT_RIDGELINE_BAND_SPAN,
+            ),
+            RATIO_ROUND_DIGITS,
+        )
+        if has_locked_ridgeline
+        else ridge_y
+    )
+    return sky_bottom_y, ridge_y, water_y
+
+
 def _build_perspective_aligned_polygon(
     topo_zone: str,
     vertical_policy: str,
@@ -1461,21 +1590,22 @@ def _build_perspective_aligned_polygon(
     road_top_y: float,
     box_ratios: Dict[str, float],
     has_locked_ridgeline: bool = False,
+    perspective_policy: str = "",
+    surface_topo_policy: str = "",
 ) -> List[List[float]]:
     """
-    全地貌三模態「100% 無重疊對稱鑲嵌分區」多邊形生成器：
-    使用共用 compute_corridor_x_bounds(vp_x) 與動態 road_top_y 確保左右立面與走廊無斷層對齊。
+    全地貌四模態「100% 無重疊對稱鑲嵌分區」多邊形生成器：
+    結合實測消失點 (vp_x, vp_y) 動態對齊水岸填海、低層削頂、空地建築還原、開闊公園天際線與高密度都會峽谷。
     """
     xl, xr = compute_corridor_x_bounds(vp_x)
     outer_y = PERSPECTIVE_OUTER_ROOF_Y_RATIO
     road_y = road_top_y
 
-    # 模態 A：填海地貌還原海域/船塢 (DEMOLISH_TO_WATER_LEVEL)
+    # 模態 A：填海地貌還原海域/船塢 (DEMOLISH_TO_WATER_LEVEL) —— 共用 compute_waterfront_y_bounds 動態計算
     if vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value:
-        sky_bottom_y = (
-            WATERFRONT_SKY_Y_BOTTOM
-            if has_locked_ridgeline
-            else WATERFRONT_RIDGE_Y_BOTTOM
+        sky_bottom_y, ridge_y, water_y = compute_waterfront_y_bounds(
+            vp_y=vp_y,
+            has_locked_ridgeline=has_locked_ridgeline,
         )
         if topo_zone == TopologicalZoneType.SKY_CANVAS.value:
             return [
@@ -1486,45 +1616,39 @@ def _build_perspective_aligned_polygon(
             ]
         if topo_zone == TopologicalZoneType.LOCKED_RIDGELINE.value:
             return [
-                [RATIO_MIN, WATERFRONT_SKY_Y_BOTTOM],
-                [RATIO_MAX, WATERFRONT_SKY_Y_BOTTOM],
-                [RATIO_MAX, WATERFRONT_RIDGE_Y_BOTTOM],
-                [RATIO_MIN, WATERFRONT_RIDGE_Y_BOTTOM],
+                [RATIO_MIN, sky_bottom_y],
+                [RATIO_MAX, sky_bottom_y],
+                [RATIO_MAX, ridge_y],
+                [RATIO_MIN, ridge_y],
             ]
         if topo_zone == TopologicalZoneType.LEFT_FACADE.value:
             return [
-                [RATIO_MIN, WATERFRONT_RIDGE_Y_BOTTOM],
-                [WATERFRONT_SHORE_X_SPAN, WATERFRONT_RIDGE_Y_BOTTOM],
-                [WATERFRONT_SHORE_X_SPAN, WATERFRONT_WATER_Y_TOP],
-                [RATIO_MIN, WATERFRONT_WATER_Y_TOP],
+                [RATIO_MIN, ridge_y],
+                [xl, ridge_y],
+                [xl, water_y],
+                [RATIO_MIN, water_y],
             ]
         if topo_zone == TopologicalZoneType.CENTRAL_BACKDROP.value:
             return [
-                [WATERFRONT_SHORE_X_SPAN, WATERFRONT_RIDGE_Y_BOTTOM],
-                [
-                    RATIO_MAX - WATERFRONT_SHORE_X_SPAN,
-                    WATERFRONT_RIDGE_Y_BOTTOM,
-                ],
-                [RATIO_MAX - WATERFRONT_SHORE_X_SPAN, WATERFRONT_WATER_Y_TOP],
-                [WATERFRONT_SHORE_X_SPAN, WATERFRONT_WATER_Y_TOP],
+                [xl, ridge_y],
+                [xr, ridge_y],
+                [xr, water_y],
+                [xl, water_y],
             ]
         if topo_zone == TopologicalZoneType.RIGHT_FACADE.value:
             return [
-                [
-                    RATIO_MAX - WATERFRONT_SHORE_X_SPAN,
-                    WATERFRONT_RIDGE_Y_BOTTOM,
-                ],
-                [RATIO_MAX, WATERFRONT_RIDGE_Y_BOTTOM],
-                [RATIO_MAX, WATERFRONT_WATER_Y_TOP],
-                [RATIO_MAX - WATERFRONT_SHORE_X_SPAN, WATERFRONT_WATER_Y_TOP],
+                [xr, ridge_y],
+                [RATIO_MAX, ridge_y],
+                [RATIO_MAX, water_y],
+                [xr, water_y],
             ]
         if topo_zone in (
             TopologicalZoneType.STREET_CORRIDOR.value,
             TopologicalZoneType.WATER_AND_DOCKYARD.value,
         ):
             return [
-                [RATIO_MIN, WATERFRONT_WATER_Y_TOP],
-                [RATIO_MAX, WATERFRONT_WATER_Y_TOP],
+                [RATIO_MIN, water_y],
+                [RATIO_MAX, water_y],
                 [RATIO_MAX, RATIO_MAX],
                 [RATIO_MIN, RATIO_MAX],
             ]
@@ -1569,7 +1693,103 @@ def _build_perspective_aligned_polygon(
                 [RATIO_MIN, RATIO_MAX],
             ]
 
-    # 模態 C：歷史摩天大樓/都會峽谷/公園天際線模式 (KEEP_CANYON_MASS / EXTRUDE_HISTORICAL_MASS)
+    # 模態 C1：空地還原歷史建築群模式 (EXTRUDE_HISTORICAL_MASS) —— 專屬中景建築拉升包絡與上方淨空
+    if vertical_policy == VerticalMassPolicy.EXTRUDE_HISTORICAL_MASS.value:
+        extrude_roof_y = round(
+            max(
+                EXTRUDE_ROOF_MIN_Y_RATIO,
+                min(sky_cutoff_y, road_y - MIN_FACADE_VERTICAL_SPAN),
+            ),
+            RATIO_ROUND_DIGITS,
+        )
+        if topo_zone == TopologicalZoneType.SKY_CANVAS.value:
+            return [
+                [RATIO_MIN, RATIO_MIN],
+                [RATIO_MAX, RATIO_MIN],
+                [RATIO_MAX, extrude_roof_y],
+                [RATIO_MIN, extrude_roof_y],
+            ]
+        if topo_zone == TopologicalZoneType.LEFT_FACADE.value:
+            return [
+                [RATIO_MIN, extrude_roof_y],
+                [xl, extrude_roof_y],
+                [xl, road_y],
+                [RATIO_MIN, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.CENTRAL_BACKDROP.value:
+            return [
+                [xl, extrude_roof_y],
+                [xr, extrude_roof_y],
+                [xr, road_y],
+                [xl, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.RIGHT_FACADE.value:
+            return [
+                [xr, extrude_roof_y],
+                [RATIO_MAX, extrude_roof_y],
+                [RATIO_MAX, road_y],
+                [xr, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.STREET_CORRIDOR.value:
+            return [
+                [RATIO_MIN, road_y],
+                [RATIO_MAX, road_y],
+                [RATIO_MAX, RATIO_MAX],
+                [RATIO_MIN, RATIO_MAX],
+            ]
+
+    # 模態 C2：開闊公園／天際線模式 (KEEP_CANYON_MASS + ALIGN_LANDMARK_VIEWPOINT 或非廣告峽谷)
+    # 保留左右與中央上方開闊天空，不將兩側天空錯劃為高樓立面，亦不硬套時代廣場窄楔尖塔
+    is_open_skyline_mode = (
+        perspective_policy == PerspectivePolicy.ALIGN_LANDMARK_VIEWPOINT.value
+        or surface_topo_policy
+        != SurfaceTopoPolicy.RESTYLE_BILLBOARDS_FACADE.value
+    )
+    if is_open_skyline_mode:
+        skyline_top_y = round(
+            max(
+                OPEN_SKYLINE_MIN_TOP_Y_RATIO,
+                min(CANYON_SKY_SIDE_Y_BOTTOM, road_y - MIN_FACADE_VERTICAL_SPAN),
+            ),
+            RATIO_ROUND_DIGITS,
+        )
+        if topo_zone == TopologicalZoneType.SKY_CANVAS.value:
+            return [
+                [RATIO_MIN, RATIO_MIN],
+                [RATIO_MAX, RATIO_MIN],
+                [RATIO_MAX, skyline_top_y],
+                [RATIO_MIN, skyline_top_y],
+            ]
+        if topo_zone == TopologicalZoneType.LEFT_FACADE.value:
+            return [
+                [RATIO_MIN, skyline_top_y],
+                [xl, skyline_top_y],
+                [xl, road_y],
+                [RATIO_MIN, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.CENTRAL_BACKDROP.value:
+            return [
+                [xl, skyline_top_y],
+                [xr, skyline_top_y],
+                [xr, road_y],
+                [xl, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.RIGHT_FACADE.value:
+            return [
+                [xr, skyline_top_y],
+                [RATIO_MAX, skyline_top_y],
+                [RATIO_MAX, road_y],
+                [xr, road_y],
+            ]
+        if topo_zone == TopologicalZoneType.STREET_CORRIDOR.value:
+            return [
+                [RATIO_MIN, road_y],
+                [RATIO_MAX, road_y],
+                [RATIO_MAX, RATIO_MAX],
+                [RATIO_MIN, RATIO_MAX],
+            ]
+
+    # 模態 C3：高密度商業都會峽谷模式 (KEEP_CANYON_MASS + RESTYLE_BILLBOARDS_FACADE)
     mid_x = round(MIDPOINT_FACTOR * (xl + xr), RATIO_ROUND_DIGITS)
     c_l = round(
         max(xl + MIN_RATIO_SPAN, mid_x - CANYON_TOWER_HALF_SPAN_X),
@@ -1635,28 +1855,86 @@ def _extract_structured_entity_features(
 ) -> Tuple[str, str, str, str]:
     """
     由證據卡提取並清洗正交三實體槽 (建築 / 載具 / 行人) 與向後相容街道描述。
+    若清洗後任一實體槽變為空字串，自動回退至對應地貌證據卡之預設核心實體詞，確保非空保底。
     """
+    ref_id = str(evidence_card.get("evidence_ref_id", "")).strip()
+    req_policy = evidence_card.get("required_policy_matrix", {})
+    vertical_policy = (
+        str(req_policy.get("vertical_mass_policy", "")).strip()
+        if isinstance(req_policy, dict)
+        else ""
+    )
+    fallback_card = next(
+        (
+            card
+            for card in DEFAULT_PHASE1_EVIDENCE_CARDS
+            if card.get("evidence_ref_id") == ref_id
+        ),
+        None,
+    )
+    if (
+        fallback_card is None
+        and vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
+    ):
+        fallback_card = next(
+            (
+                card
+                for card in DEFAULT_PHASE1_EVIDENCE_CARDS
+                if card.get("evidence_ref_id")
+                == "EVID_HK_WATERFRONT_RECLAMATION_01"
+            ),
+            None,
+        )
+
+    default_arch = (
+        str(fallback_card.get("verified_architectural_features", "")).strip()
+        if fallback_card
+        else "historical regional vernacular buildings with period shopfronts and signage"
+    )
+    default_vehicle = (
+        str(fallback_card.get("verified_vehicle_features", "")).strip()
+        if fallback_card
+        else "historical street surface with authentic period vehicles"
+    )
+    default_pedestrian = (
+        str(fallback_card.get("verified_pedestrian_features", "")).strip()
+        if fallback_card
+        else "local pedestrians in authentic period attire"
+    )
+
     arch_feat = _strip_haze_and_degrading_terms(
         str(evidence_card.get("verified_architectural_features", "")),
         enforce_daylight=input_is_daylight,
     )
+    if not arch_feat:
+        logger.warning(
+            f"⚠️ [三實體槽非空保底] 證據卡 {ref_id or 'UNKNOWN'} 建築實體槽清洗後為空，回退至預設核心建築詞。"
+        )
+        arch_feat = default_arch
+
     vehicle_feat = _strip_haze_and_degrading_terms(
         str(evidence_card.get("verified_vehicle_features", "")),
         enforce_daylight=input_is_daylight,
     )
+    if not vehicle_feat:
+        logger.warning(
+            f"⚠️ [三實體槽非空保底] 證據卡 {ref_id or 'UNKNOWN'} 載具實體槽清洗後為空，回退至預設核心載具詞。"
+        )
+        vehicle_feat = default_vehicle
+
     pedestrian_feat = _strip_haze_and_degrading_terms(
         str(evidence_card.get("verified_pedestrian_features", "")),
         enforce_daylight=input_is_daylight,
     )
-    raw_street = str(evidence_card.get("verified_street_features", ""))
-    if vehicle_feat or pedestrian_feat:
-        street_feat = ", ".join(
-            part for part in (vehicle_feat, pedestrian_feat) if part
+    if not pedestrian_feat:
+        logger.warning(
+            f"⚠️ [三實體槽非空保底] 證據卡 {ref_id or 'UNKNOWN'} 行人實體槽清洗後為空，回退至預設核心行人詞。"
         )
-    else:
-        street_feat = _strip_haze_and_degrading_terms(
-            raw_street, enforce_daylight=input_is_daylight
-        )
+        pedestrian_feat = default_pedestrian
+
+    street_feat = ", ".join(
+        part for part in (vehicle_feat, pedestrian_feat) if part
+    )
     return arch_feat, vehicle_feat, pedestrian_feat, street_feat
 
 
@@ -1696,10 +1974,24 @@ def _sanitize_and_enrich_plan(
         "grounding_mode", "DIRECT_ARCHIVAL_EVIDENCE"
     )
     evidence_ref_id = evidence_card.get("evidence_ref_id", "EVID_DEFAULT_01")
-    max_hist_stories = int(
-        evidence_card.get("max_historical_stories", DEFAULT_LOW_RISE_MAX_STORIES)
+    max_hist_stories = _safe_int(
+        evidence_card.get("max_historical_stories"),
+        DEFAULT_LOW_RISE_MAX_STORIES,
     )
-    input_is_daylight = bool(evidence_context.get("input_is_daylight", True))
+    raw_input_is_daylight = evidence_context.get("input_is_daylight")
+    if raw_input_is_daylight is None:
+        err_msg = _sanitize_sensitive_log_text(
+            "輸入原圖無法解碼或影像格式損毀，無法產生重建規劃契約"
+        )
+        raise HTTPException(
+            status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
+            detail={
+                "error": "INVALID_INPUT_IMAGE",
+                "error_level": "CONTENT_REJECT",
+                "message": err_msg,
+            },
+        )
+    input_is_daylight = bool(raw_input_is_daylight)
     raw_palette = evidence_card.get("verified_color_palette_prompt", "")
     color_palette_prompt = _strip_haze_and_degrading_terms(
         raw_palette, enforce_daylight=input_is_daylight
@@ -1731,14 +2023,12 @@ def _sanitize_and_enrich_plan(
         "reference_is_monochrome", False
     )
     plan_dict["input_is_daylight"] = input_is_daylight
-    plan_dict["input_luma"] = evidence_context.get(
-        "input_luma", DEFAULT_NEUTRAL_LUMA
+    plan_dict["input_luma"] = evidence_context.get("input_luma")
+    plan_dict["ipadapter_weight"] = _safe_float(
+        evidence_card.get("ipadapter_weight"), DEFAULT_IPADAPTER_WEIGHT
     )
-    plan_dict["ipadapter_weight"] = float(
-        evidence_card.get("ipadapter_weight", DEFAULT_IPADAPTER_WEIGHT)
-    )
-    plan_dict["ipadapter_end_at"] = float(
-        evidence_card.get("ipadapter_end_at", DEFAULT_IPADAPTER_END_AT)
+    plan_dict["ipadapter_end_at"] = _safe_float(
+        evidence_card.get("ipadapter_end_at"), DEFAULT_IPADAPTER_END_AT
     )
 
     vis_arch = plan_dict.get("visual_archetype", {})
@@ -1750,14 +2040,58 @@ def _sanitize_and_enrich_plan(
 
     req_policy = evidence_card.get("required_policy_matrix")
     if isinstance(req_policy, dict) and len(req_policy) == MIN_POLICY_MATRIX_KEYS:
-        policy_matrix = dict(req_policy)
+        raw_policy_matrix = dict(req_policy)
     else:
-        policy_matrix = plan_dict.get("policy_matrix", {})
-        if not isinstance(policy_matrix, dict):
-            policy_matrix = {}
+        raw_policy_matrix = plan_dict.get("policy_matrix", {})
+        if not isinstance(raw_policy_matrix, dict):
+            raw_policy_matrix = {}
 
-    backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
-    vertical_policy = policy_matrix.get("vertical_mass_policy", "")
+    valid_perspectives = {e.value for e in PerspectivePolicy}
+    valid_verticals = {e.value for e in VerticalMassPolicy}
+    valid_surfaces = {e.value for e in SurfaceTopoPolicy}
+    valid_backdrops = {e.value for e in BackdropSkyPolicy}
+
+    raw_p = str(raw_policy_matrix.get("perspective_policy", "")).strip().upper()
+    raw_v = str(raw_policy_matrix.get("vertical_mass_policy", "")).strip().upper()
+    raw_s = str(raw_policy_matrix.get("surface_topo_policy", "")).strip().upper()
+    raw_b = str(raw_policy_matrix.get("backdrop_sky_policy", "")).strip().upper()
+
+    perspective_policy = (
+        raw_p
+        if raw_p in valid_perspectives
+        else PerspectivePolicy.LOCK_STREET_CORRIDOR.value
+    )
+    vertical_policy = (
+        raw_v
+        if raw_v in valid_verticals
+        else VerticalMassPolicy.TRUNCATE_TO_LOW_RISE.value
+    )
+    surface_topo_policy = (
+        raw_s
+        if raw_s in valid_surfaces
+        else SurfaceTopoPolicy.VERNACULAR_FACADE_SIGNAGE.value
+    )
+    backdrop_policy = (
+        raw_b
+        if raw_b in valid_backdrops
+        else BackdropSkyPolicy.RELEASE_UPPER_SKY.value
+    )
+    if (
+        raw_p != perspective_policy
+        or raw_v != vertical_policy
+        or raw_s != surface_topo_policy
+        or raw_b != backdrop_policy
+    ):
+        logger.warning(
+            f"⚠️ [Stage 1 政策枚舉正規化] 偵測到非預期 policy_matrix 值 "
+            f"({raw_policy_matrix})，已安全回退為合法枚舉。"
+        )
+    policy_matrix = {
+        "perspective_policy": perspective_policy,
+        "vertical_mass_policy": vertical_policy,
+        "surface_topo_policy": surface_topo_policy,
+        "backdrop_sky_policy": backdrop_policy,
+    }
     plan_dict["policy_matrix"] = policy_matrix
 
     enforce_sky_truncation = (
@@ -1792,10 +2126,9 @@ def _sanitize_and_enrich_plan(
             ),
         ),
     )
-    card_hw_ratio = float(
-        evidence_card.get(
-            "height_to_street_width_ratio", DEFAULT_HISTORICAL_CEILING_RATIO
-        )
+    card_hw_ratio = _safe_float(
+        evidence_card.get("height_to_street_width_ratio"),
+        DEFAULT_HISTORICAL_CEILING_RATIO,
     )
     max_arch_h = (
         min(LOW_RISE_MAX_HEIGHT_CAP, card_hw_ratio)
@@ -1808,6 +2141,10 @@ def _sanitize_and_enrich_plan(
         )
     )
 
+    _, waterfront_ridge_y, waterfront_water_y = compute_waterfront_y_bounds(
+        vp_y=vp_y,
+        has_locked_ridgeline=is_waterfront_lock_mode,
+    )
     sky_cutoff_y_ratio = (
         round(
             max(MIN_SKY_CUTOFF_Y_RATIO, RATIO_MAX - max_arch_h),
@@ -1815,14 +2152,14 @@ def _sanitize_and_enrich_plan(
         )
         if enforce_sky_truncation
         else (
-            WATERFRONT_RIDGE_Y_BOTTOM
+            waterfront_ridge_y
             if vertical_policy
             == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
             else CANYON_SKY_SIDE_Y_BOTTOM
         )
     )
     road_top_y_ratio = (
-        WATERFRONT_WATER_Y_TOP
+        waterfront_water_y
         if vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
         else compute_road_top_y_ratio(vp_y, sky_cutoff_y_ratio)
     )
@@ -1925,6 +2262,8 @@ def _sanitize_and_enrich_plan(
             road_top_y=road_top_y_ratio,
             box_ratios=raw_box,
             has_locked_ridgeline=is_waterfront_lock_mode,
+            perspective_policy=perspective_policy,
+            surface_topo_policy=surface_topo_policy,
         )
         _apply_polygon_and_sync_fields(contract, aligned_poly)
 
@@ -1980,7 +2319,9 @@ def _sanitize_and_enrich_plan(
             "post_composite_rule": post_rule,
         }
 
-        conf = float(contract.get("confidence", DEFAULT_CONTRACT_CONFIDENCE))
+        conf = _safe_float(
+            contract.get("confidence"), DEFAULT_CONTRACT_CONFIDENCE
+        )
         if is_proxy_mode:
             conf = min(PROXY_MODE_CONFIDENCE_CAP, conf)
         contract["confidence"] = max(RATIO_MIN, min(RATIO_MAX, conf))
@@ -1992,9 +2333,18 @@ def _sanitize_and_enrich_plan(
         sanitized_contracts.append(contract)
 
     card_zones = list(evidence_card.get("operator_mapping_rules", {}).keys())
-    required_zones: List[str] = (
-        card_zones if card_zones else list(DEFAULT_STREET_FIVE_ZONES)
-    )
+    if card_zones:
+        required_zones = list(card_zones)
+    elif vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value:
+        required_zones = [
+            TopologicalZoneType.SKY_CANVAS.value,
+            TopologicalZoneType.LEFT_FACADE.value,
+            TopologicalZoneType.CENTRAL_BACKDROP.value,
+            TopologicalZoneType.RIGHT_FACADE.value,
+            TopologicalZoneType.WATER_AND_DOCKYARD.value,
+        ]
+    else:
+        required_zones = list(DEFAULT_STREET_FIVE_ZONES)
     if (
         is_waterfront_lock_mode
         and TopologicalZoneType.LOCKED_RIDGELINE.value not in required_zones
@@ -2065,8 +2415,16 @@ def _sanitize_and_enrich_plan(
                     TopologicalZoneType.CENTRAL_BACKDROP.value
                 ],
             ),
-            "confidence": DEFAULT_CONTRACT_CONFIDENCE,
-            "requires_human_confirmation": is_proxy_mode,
+            "confidence": (
+                min(PROXY_MODE_CONFIDENCE_CAP, DEFAULT_CONTRACT_CONFIDENCE)
+                if is_proxy_mode
+                else DEFAULT_CONTRACT_CONFIDENCE
+            ),
+            "requires_human_confirmation": (
+                is_proxy_mode
+                or DEFAULT_CONTRACT_CONFIDENCE
+                < HUMAN_CONFIRM_CONFIDENCE_THRESHOLD
+            ),
             "inpaint_mask_mode": c_mask,
             "control_representation": c_ctrl,
             "post_composite_rule": c_post,
@@ -2088,6 +2446,8 @@ def _sanitize_and_enrich_plan(
                 RATIO_MIN, RATIO_MIN, RATIO_MAX, RATIO_MAX
             ),
             has_locked_ridgeline=is_waterfront_lock_mode,
+            perspective_policy=perspective_policy,
+            surface_topo_policy=surface_topo_policy,
         )
         _apply_polygon_and_sync_fields(auto_contract, auto_poly)
         sanitized_contracts.append(auto_contract)
@@ -2123,13 +2483,16 @@ async def _call_gemini_with_fallback(
         logger.error(f"🚨 [{task_label}] Gemini Client 未初始化。")
         return None
 
+    with _MODEL_QUEUE_LOCK:
+        queue_snapshot = list(CANDIDATE_MODELS_QUEUE)
+        dead_snapshot = set(DEAD_MODELS_BLACKLIST)
     raw_queue = (
-        list(CANDIDATE_MODELS_QUEUE)
-        if CANDIDATE_MODELS_QUEUE
+        queue_snapshot
+        if queue_snapshot
         else await get_candidate_models(client)
     )
     candidate_models = [
-        m for m in raw_queue if m and m not in DEAD_MODELS_BLACKLIST
+        m for m in raw_queue if m and m not in dead_snapshot
     ]
     if not candidate_models:
         candidate_models = list(FALLBACK_GEMINI_MODELS)
@@ -2140,7 +2503,7 @@ async def _call_gemini_with_fallback(
                 MODEL_PRIORITY_LITE if "lite" in m else MODEL_PRIORITY_PRIMARY
             )
         )
-    elif ACTIVE_MODEL and ACTIVE_MODEL not in DEAD_MODELS_BLACKLIST:
+    elif ACTIVE_MODEL and ACTIVE_MODEL not in dead_snapshot:
         if ACTIVE_MODEL in candidate_models:
             candidate_models.remove(ACTIVE_MODEL)
         candidate_models.insert(FIRST_ITEM_INDEX, ACTIVE_MODEL)
@@ -2149,35 +2512,55 @@ async def _call_gemini_with_fallback(
     for model_name in candidate_models:
         try:
             logger.info(f"🧠 [{task_label}] 執行非同步模型: {model_name}")
-            response = await client.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    response_schema=response_schema,
-                    temperature=temperature,
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        response_schema=response_schema,
+                        temperature=temperature,
+                    ),
                 ),
+                timeout=GEMINI_REQUEST_TIMEOUT_SEC,
             )
+            if (
+                not response
+                or not getattr(response, "text", None)
+                or not str(response.text).strip()
+            ):
+                raise ValueError(
+                    f"[{task_label}] 模型 {model_name} 回傳空內容或遭安全攔截"
+                )
             raw_text = _clean_json_markdown(response.text)
-            return json.loads(raw_text)
+            parsed_data = json.loads(raw_text)
+            if response_schema is not None:
+                if hasattr(response_schema, "model_validate"):
+                    validated = response_schema.model_validate(parsed_data)
+                    return validated.model_dump()
+                if hasattr(response_schema, "parse_obj"):
+                    validated = response_schema.parse_obj(parsed_data)
+                    return validated.dict()
+            return parsed_data
         except Exception as e:
-            err_str = str(e)
-            last_error = e
-            if "404" in err_str or "NOT_FOUND" in err_str:
-                DEAD_MODELS_BLACKLIST.add(model_name)
-                if model_name in CANDIDATE_MODELS_QUEUE:
-                    CANDIDATE_MODELS_QUEUE.remove(model_name)
+            safe_err_str = _sanitize_sensitive_log_text(e)
+            last_error = safe_err_str
+            if "404" in safe_err_str or "NOT_FOUND" in safe_err_str:
+                with _MODEL_QUEUE_LOCK:
+                    DEAD_MODELS_BLACKLIST.add(model_name)
+                    if model_name in CANDIDATE_MODELS_QUEUE:
+                        CANDIDATE_MODELS_QUEUE.remove(model_name)
                 logger.warning(
                     f"🚫 [{task_label}] 模型 {model_name} 回傳 404，已永久移出候選佇列。"
                 )
             else:
                 logger.warning(
-                    f"⚠️ [{task_label}] 模型 {model_name} 執行異常，切換下一候選模型: {err_str}"
+                    f"⚠️ [{task_label}] 模型 {model_name} 執行異常，切換下一候選模型: {safe_err_str}"
                 )
 
     logger.error(
-        f"❌ [{task_label}] 所有候選模型均失敗，最後錯誤: {str(last_error)}"
+        f"❌ [{task_label}] 所有候選模型均失敗，最後錯誤: {_sanitize_sensitive_log_text(last_error)}"
     )
     return None
 
@@ -2194,7 +2577,23 @@ async def plan_historical_reconstruction(
     evidence_card = evidence_context["evidence_card"]
     ref_img_bytes = evidence_context.get("reference_image_bytes")
     ref_is_mono = evidence_context.get("reference_is_monochrome", False)
-    input_is_daylight = evidence_context.get("input_is_daylight", True)
+    raw_input_is_daylight = evidence_context.get("input_is_daylight")
+    if raw_input_is_daylight is None:
+        err_msg = _sanitize_sensitive_log_text(
+            "輸入原圖無法解碼或影像格式損毀，無法進行 Stage 1 明度與地貌分析"
+        )
+        logger.error(
+            f"🚨 [Stage 1 原圖解碼失敗攔截] HTTP {HTTP_STATUS_UNPROCESSABLE_ENTITY} | {err_msg}"
+        )
+        raise HTTPException(
+            status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
+            detail={
+                "error": "INVALID_INPUT_IMAGE",
+                "error_level": "CONTENT_REJECT",
+                "message": err_msg,
+            },
+        )
+    input_is_daylight = bool(raw_input_is_daylight)
 
     mime_type = _detect_mime_type(image_bytes)
     contents_list: List[Any] = [
@@ -2219,9 +2618,49 @@ async def plan_historical_reconstruction(
         else "Preserve the ambient lighting time-of-day of the user's input photo."
     )
 
-    required_zones_list = list(
+    card_rule_zones = list(
         evidence_card.get("operator_mapping_rules", {}).keys()
-    ) or list(DEFAULT_STREET_FIVE_ZONES)
+    )
+    if card_rule_zones:
+        required_zones_list = card_rule_zones
+    else:
+        req_vert = str(
+            evidence_card.get("required_policy_matrix", {}).get(
+                "vertical_mass_policy", ""
+            )
+        ).upper()
+        loc_hint_lower = (location or "").lower()
+        is_waterfront_hint = (
+            req_vert == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
+            or any(
+                kw in loc_hint_lower
+                for kw in (
+                    "harbour",
+                    "harbor",
+                    "waterfront",
+                    "dockyard",
+                    "seawall",
+                    "pier",
+                    "船塢",
+                    "海旁",
+                    "海濱",
+                    "碼頭",
+                    "填海",
+                )
+            )
+        )
+        required_zones_list = (
+            [
+                TopologicalZoneType.SKY_CANVAS.value,
+                TopologicalZoneType.LOCKED_RIDGELINE.value,
+                TopologicalZoneType.LEFT_FACADE.value,
+                TopologicalZoneType.CENTRAL_BACKDROP.value,
+                TopologicalZoneType.RIGHT_FACADE.value,
+                TopologicalZoneType.WATER_AND_DOCKYARD.value,
+            ]
+            if is_waterfront_hint
+            else list(DEFAULT_STREET_FIVE_ZONES)
+        )
 
     arch_feat, vehicle_feat, pedestrian_feat, _ = (
         _extract_structured_entity_features(evidence_card, input_is_daylight)
@@ -2282,7 +2721,10 @@ VERIFIED HISTORICAL EVIDENCE CARD TO ENFORCE:
     plan_dict["error_level"] = error_level
 
     legacy_bboxes = [z["bbox"] for z in plan_dict.get("protected_zones", [])]
-    reasoning_str = " | ".join(plan_dict.get("reasoning_steps", []))
+    raw_reasoning_steps = plan_dict.get("reasoning_steps") or []
+    reasoning_str = " | ".join(
+        str(step) for step in raw_reasoning_steps if step is not None
+    )
 
     op_summary = {
         c["topological_zone"]: c["change_operator"]
@@ -2360,6 +2802,14 @@ async def verify_reconstruction_dual_track(
 
     contents_list: List[Any] = [orig_part]
     has_ref_image = reference_image_bytes is not None
+    if historical_reference_applied and not has_ref_image:
+        logger.warning(
+            "⚠️ [Stage 4 零靜默欺騙攔截] 呼叫端傳入 historical_reference_applied=True，"
+            "但未提供實體史料參考圖 (reference_image_bytes=None)，強制覆寫為 False。"
+        )
+    effective_historical_ref_applied = bool(
+        historical_reference_applied and has_ref_image
+    )
     if has_ref_image:
         ref_mime = _detect_mime_type(reference_image_bytes)
         ref_part = types.Part.from_bytes(
@@ -2387,31 +2837,35 @@ async def verify_reconstruction_dual_track(
         "plan_id", f"AUDIT_{uuid.uuid4().hex[:AUDIT_ID_HEX_LEN].upper()}"
     )
     evidence_ref_id = (plan_data or {}).get("evidence_ref_id", "EVID_DEFAULT_01")
-    allowed_max_stories = int(
-        (plan_data or {}).get(
-            "max_historical_stories", DEFAULT_LOW_RISE_MAX_STORIES
-        )
+    allowed_max_stories = _safe_int(
+        (plan_data or {}).get("max_historical_stories"),
+        DEFAULT_LOW_RISE_MAX_STORIES,
     )
-    input_is_daylight = bool((plan_data or {}).get("input_is_daylight", True))
+    raw_plan_daylight = (plan_data or {}).get("input_is_daylight")
+    if raw_plan_daylight is None:
+        orig_luma, orig_is_daylight = _detect_daylight_illumination(
+            original_image_bytes
+        )
+    else:
+        orig_luma = (plan_data or {}).get("input_luma")
+        orig_is_daylight = bool(raw_plan_daylight)
+    input_is_daylight = bool(orig_is_daylight is True)
 
-    vp_x = float(
-        geo_profile.get("vanishing_point_x_ratio", DEFAULT_VANISHING_POINT_X)
+    vp_x = _safe_float(
+        geo_profile.get("vanishing_point_x_ratio"), DEFAULT_VANISHING_POINT_X
     )
     corridor_xl, corridor_xr = compute_corridor_x_bounds(vp_x)
 
-    target_max_height = float(
-        geo_profile.get(
-            "max_architecture_height_ratio", DEFAULT_HISTORICAL_CEILING_RATIO
-        )
+    target_max_height = _safe_float(
+        geo_profile.get("max_architecture_height_ratio"),
+        DEFAULT_HISTORICAL_CEILING_RATIO,
     )
-    outer_wing_max_height = float(
-        geo_profile.get(
-            "outer_wing_max_height_ratio",
-            round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, RATIO_ROUND_DIGITS),
-        )
+    outer_wing_max_height = _safe_float(
+        geo_profile.get("outer_wing_max_height_ratio"),
+        round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, RATIO_ROUND_DIGITS),
     )
-    target_min_sky = float(
-        geo_profile.get("min_sky_visibility_ratio", MIN_SKY_VISIBILITY_RATIO)
+    target_min_sky = _safe_float(
+        geo_profile.get("min_sky_visibility_ratio"), MIN_SKY_VISIBILITY_RATIO
     )
 
     expected_zones = _extract_expected_zones_from_plan(plan_data)
@@ -2434,12 +2888,13 @@ CRITICAL BLIND FORENSIC RULES:
    - Inspect {candidate_label} carefully. Set `is_full_color_not_monochrome = false` ONLY IF {candidate_label} is truly black-and-white, greyscale, or monochromatic (do NOT mark vibrant multi-colored warm images as monochrome).
    - Set `daylight_illumination_preserved = false` if IMAGE 1 is daytime but {candidate_label} was turned into a dark night/dusk scene!
    - STRICT PHOTOREALISM VETO: If {candidate_label} exhibits cartoon/illustrative shading, painterly smoothing, 3D video game graphics, large untextured flat solid-color barrier walls or panels, smooth plastic-like artificial asphalt, or cartoonish flat billboard blocks, you MUST set `is_photorealistic_documentary_photo = false` and set `media_style_classification` to `CARTOON_OR_ILLUSTRATION` or `VIDEO_GAME_3D_RENDER`!
-2. EXACT BBOX, STORY COUNT, VEHICLE STRUCTURAL INTEGRITY & FOREGROUND CROWD CHECK (`visual_evidence_inventory`):
+2. EXACT BBOX, STORY COUNT, VEHICLE/WATERCRAFT STRUCTURAL INTEGRITY & FOREGROUND CROWD CHECK (`visual_evidence_inventory`):
    - Measure `tallest_building_bbox_xyxy` `[x_min, y_min, x_max, y_max]` (0.0 to 1.0) and `estimated_max_building_stories` of the tallest building in {candidate_label}.
-   - Set `vehicles_structurally_realistic_and_on_lanes = false` if modern 2000s/2020s vehicles remain unrewritten, if expected iconic transit vehicles (trams, buses, taxicabs) are missing on a busy main avenue, if vehicles are deformed/toy-like, if ANY vehicles are conjoined/fused/merged/double-bodied, OR if an oversized blurry foreground car roof/hood obstructs a major corner of the roadway.
+   - Set `vehicles_structurally_realistic_and_on_lanes = false` if modern 2000s/2020s vehicles remain unrewritten, if expected iconic transit vehicles (trams, buses, taxicabs) are missing on a busy main avenue, if vehicles are deformed/toy-like, if ANY vehicles are conjoined/fused/merged/double-bodied, OR if an oversized blurry foreground car roof/hood obstructs a major corner of the roadway. For waterfront reclamation (`DEMOLISH_TO_WATER_LEVEL`), evaluate this field by historical realism and structural integrity of harbour watercraft (period cargo steamships, tugboats, ferries) and absence of modern cars/highways on reclaimed water. For open park/landscape viewpoints (`ALIGN_LANDMARK_VIEWPOINT`), evaluate this field by period authenticity of vehicles on surrounding drives/pathways or absence of modern vehicles intruding onto lawns/walkways.
    - Set `pedestrians_attire_and_appearance_authentic = false` if pedestrians wear modern 21st-century clothing/backpacks, look like distorted/abstract ghost figures, OR if IMAGE 1 clearly has a bustling foreground pedestrian crosswalk/sidewalk crowd that vanished or was wiped out in {candidate_label}!
-3. ALL-TERRAIN ZONE-BY-ZONE INDEPENDENT VERDICT (`zone_audits`):
+3. ALL-TERRAIN ZONE-BY-ZONE INDEPENDENT VERDICT (`zone_audits` & `modern_artifact_zones`):
    - Evaluate ALL {len(expected_zones)} active zones ({', '.join(expected_zones)}) in {candidate_label} independently against the Historical Reference and Evidence Card.
+   - Whenever `track1_audit.modern_artifacts_detected` is non-empty, list ONLY the exact topological zone(s) physically containing those modern artifacts in `modern_artifact_zones` (never list clean `SKY_CANVAS`).
    - Having abundant open sky does NOT mean building heights are compliant: audit each flanking facade (`LEFT_FACADE`, `RIGHT_FACADE`, `CENTRAL_BACKDROP`) independently for height envelope, authentic storefronts, and signage without wrongly failing a clean `SKY_CANVAS`."""
 
     prompt = (
@@ -2459,32 +2914,22 @@ CRITICAL BLIND FORENSIC RULES:
     )
 
     if not qa_dict:
-        return {
-            "pass": False,
-            "qa_compliance_score": RATIO_MIN,
-            "passing_zone_count": ZERO_COUNT,
-            "total_zone_count": len(expected_zones),
-            "pass_scene_identity": False,
-            "is_photorealistic": False,
-            "daylight_ok": False,
-            "vehicles_realistic": False,
-            "pedestrians_authentic": False,
-            "historical_reference_applied": historical_reference_applied,
-            "measured_hsv_saturation": _measure_mean_hsv_saturation(
-                generated_image_bytes
-            ),
-            "measured_building_height_ratio": DEFAULT_FALLBACK_HEIGHT_RATIO,
-            "estimated_max_building_stories": ZERO_COUNT,
-            "has_valid_global_foundation": False,
-            "zone_verification_map": {},
-            "reason": "Tri-Modal QA 服務無法取得有效回應",
-            "bboxes": [],
-            "error_level": "SYSTEM_WARNING_SKIP",
-            "primary_defect_zone": "NONE",
-            "failed_region_ids": [],
-            "failed_topological_zones": [],
-            "raw_semantic_data": plan_data or {},
-        }
+        err_msg = _sanitize_sensitive_log_text(
+            "Tri-Modal QA 服務所有 Gemini 候選模型均失效，無法取得有效驗收結果"
+        )
+        logger.error(
+            f"🚨 [Stage 4 基礎設施故障熔斷] Plan: {plan_id} | "
+            f"HTTP {HTTP_STATUS_SERVICE_UNAVAILABLE} | {err_msg}"
+        )
+        raise HTTPException(
+            status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "VLM_QA_SERVICE_UNAVAILABLE",
+                "error_level": "SYSTEM_WARNING_SKIP",
+                "plan_id": plan_id,
+                "message": err_msg,
+            },
+        )
 
     qa_dict["schema_version"] = QA_SCHEMA_VERSION
 
@@ -2519,11 +2964,44 @@ CRITICAL BLIND FORENSIC RULES:
         is_full_color = vlm_reported_full_color
     inv["is_full_color_not_monochrome"] = is_full_color
 
-    daylight_ok = (
-        bool(inv.get("daylight_illumination_preserved", True))
-        if input_is_daylight
-        else True
+    measured_gen_luma, gen_is_daylight = _detect_daylight_illumination(
+        generated_image_bytes
     )
+    vlm_reported_daylight = bool(
+        inv.get("daylight_illumination_preserved", True)
+    )
+    illumination_decode_failed = (
+        orig_is_daylight is None
+        or measured_gen_luma is None
+        or gen_is_daylight is None
+    )
+    lowlight_overexposed = False
+    if illumination_decode_failed:
+        daylight_ok = False
+        logger.warning(
+            f"⚠️ [影像明度解碼失敗攔截] 原圖或生成圖 Luma 解碼失敗 "
+            f"(orig_luma={orig_luma}, gen_luma={measured_gen_luma})，強制 daylight_ok=False。"
+        )
+    elif orig_is_daylight is True:
+        daylight_ok = bool(vlm_reported_daylight and gen_is_daylight)
+        if vlm_reported_daylight and not gen_is_daylight:
+            logger.info(
+                f"☀️ [客觀日間明度校準] VLM 主觀回報日間守恆={vlm_reported_daylight}，"
+                f"但生成圖實測 Luma={measured_gen_luma:.1f} 低於日間門檻 ({DAYLIGHT_LUMINANCE_THRESHOLD})，"
+                f"強制覆寫 daylight_ok=False。"
+            )
+    else:
+        lowlight_overexposed = (
+            measured_gen_luma >= NIGHT_OVEREXPOSED_LUMA_THRESHOLD
+        )
+        daylight_ok = bool(vlm_reported_daylight and (not lowlight_overexposed))
+        if lowlight_overexposed:
+            logger.info(
+                f"🌙 [低光/夜間光照守恆校準] 原圖為低光/夜間場景 (orig_luma={orig_luma})，"
+                f"但生成圖實測 Luma={measured_gen_luma:.1f} 過曝為白天 (>= {NIGHT_OVEREXPOSED_LUMA_THRESHOLD})，"
+                f"強制覆寫 daylight_ok=False。"
+            )
+    inv["daylight_illumination_preserved"] = daylight_ok
     is_photorealistic = (
         bool(inv.get("is_photorealistic_documentary_photo", False))
         and is_full_color
@@ -2535,8 +3013,8 @@ CRITICAL BLIND FORENSIC RULES:
     pedestrians_authentic = bool(
         inv.get("pedestrians_attire_and_appearance_authentic", True)
     )
-    estimated_stories = int(
-        inv.get("estimated_max_building_stories", DEFAULT_ESTIMATED_STORIES)
+    estimated_stories = _safe_int(
+        inv.get("estimated_max_building_stories"), DEFAULT_ESTIMATED_STORIES
     )
 
     raw_tallest = inv.get("tallest_building_bbox_xyxy")
@@ -2579,13 +3057,10 @@ CRITICAL BLIND FORENSIC RULES:
     )
 
     zone_verification_map: Dict[str, bool] = {
-        z_name: True for z_name in expected_zones
+        z_name: False for z_name in expected_zones
     }
-    failed_zones: List[str] = [
-        fz
-        for fz in qa_dict.get("failed_topological_zones", [])
-        if fz in zone_verification_map
-    ]
+    audited_zones: Set[str] = set()
+    failed_zones: List[str] = []
 
     for z_item in zone_audits:
         if isinstance(z_item, dict):
@@ -2593,19 +3068,77 @@ CRITICAL BLIND FORENSIC RULES:
                 z_item.get("topological_zone"), ""
             )
             if z_name in zone_verification_map:
+                audited_zones.add(z_name)
                 z_pass = bool(z_item.get("zone_passed", False))
                 zone_verification_map[z_name] = z_pass
                 if not z_pass and z_name not in failed_zones:
                     failed_zones.append(z_name)
 
+    for raw_fz in qa_dict.get("failed_topological_zones", []):
+        fz = _normalize_topological_zone(raw_fz, "")
+        if fz in zone_verification_map:
+            zone_verification_map[fz] = False
+            if fz not in failed_zones:
+                failed_zones.append(fz)
+
+    unaudited_zones = [z for z in expected_zones if z not in audited_zones]
+    for u_z in unaudited_zones:
+        zone_verification_map[u_z] = False
+        if u_z not in failed_zones:
+            failed_zones.append(u_z)
+
+    perspective_policy = policy_matrix.get("perspective_policy", "")
+    surface_topo_policy = policy_matrix.get("surface_topo_policy", "")
     backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
     vertical_policy = policy_matrix.get("vertical_mass_policy", "")
     enforce_low_rise_truncation = (
         backdrop_policy == BackdropSkyPolicy.RELEASE_UPPER_SKY.value
         or vertical_policy == VerticalMassPolicy.TRUNCATE_TO_LOW_RISE.value
     )
+    is_waterfront_demolition = (
+        vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
+    )
+    is_extrude_historical_mass = (
+        vertical_policy == VerticalMassPolicy.EXTRUDE_HISTORICAL_MASS.value
+    )
+    enforce_envelope_and_story_audit = (
+        enforce_low_rise_truncation or is_waterfront_demolition
+    )
+    is_reclaimed_to_water_or_landscape = (
+        is_waterfront_demolition
+        or surface_topo_policy
+        == SurfaceTopoPolicy.RECONSTRUCT_DOCKYARD_INFRA.value
+        or (
+            perspective_policy
+            == PerspectivePolicy.ALIGN_LANDMARK_VIEWPOINT.value
+            and surface_topo_policy
+            != SurfaceTopoPolicy.RESTYLE_BILLBOARDS_FACADE.value
+        )
+    )
+    if is_waterfront_demolition:
+        effective_allowed_height = target_max_height
+        water_top_y = _safe_float(
+            geo_profile.get("road_top_y_ratio"), WATERFRONT_WATER_Y_TOP
+        )
+        bbox_center_y = MIDPOINT_FACTOR * (
+            tallest_b_box["y_min_ratio"] + tallest_b_box["y_max_ratio"]
+        )
+        if (
+            TopologicalZoneType.WATER_AND_DOCKYARD.value
+            in zone_verification_map
+            and bbox_center_y >= water_top_y
+        ):
+            tallest_building_zone = TopologicalZoneType.WATER_AND_DOCKYARD.value
+
+    global_render_failed = (
+        (not is_photorealistic) or (not is_full_color) or (not daylight_ok)
+    )
 
     override_reasons: List[str] = []
+    if unaudited_zones:
+        override_reasons.append(
+            f"[分區漏審攔截] VLM 未顯式審計以下預期分區，強制判為未通過: {unaudited_zones}"
+        )
 
     if not is_full_color:
         t1["render_integrity_and_color_valid"] = False
@@ -2620,24 +3153,24 @@ CRITICAL BLIND FORENSIC RULES:
 
     if not daylight_ok:
         t1["render_integrity_and_color_valid"] = False
-        override_reasons.append(
-            "[光照守恆攔截] 原圖為日間場景，但生成圖被錯誤拉暗為黃昏或夜景"
-        )
+        if illumination_decode_failed:
+            override_reasons.append(
+                f"[影像明度解碼失敗攔截] 無法解析原圖或生成圖明度 (orig_luma={orig_luma}, gen_luma={measured_gen_luma})，禁止放行"
+            )
+        elif lowlight_overexposed:
+            override_reasons.append(
+                f"[低光/夜間光照守恆攔截] 原圖為低光/夜間場景，但生成圖過曝為明亮白天 (gen_luma={measured_gen_luma:.1f})"
+            )
+        else:
+            override_reasons.append(
+                "[光照守恆攔截] 原圖為日間場景，但生成圖被錯誤拉暗為黃昏或夜景"
+            )
 
     if not is_photorealistic:
         t1["render_integrity_and_color_valid"] = False
         override_reasons.append(
-            f"[寫實度一票否決] 畫面呈現非寫實照片風格、扁平純色牆或塑膠質感 (檢測分類={media_style}, 客觀全彩={is_full_color})"
+            f"[寫實度一票否決] 全域渲染失效：畫面呈現非寫實照片風格、扁平純色牆或塑膠質感 (檢測分類={media_style}, 客觀全彩={is_full_color})"
         )
-        for z_k in (
-            TopologicalZoneType.LEFT_FACADE.value,
-            TopologicalZoneType.RIGHT_FACADE.value,
-            foreground_zone,
-        ):
-            if z_k in zone_verification_map:
-                zone_verification_map[z_k] = False
-                if z_k not in failed_zones:
-                    failed_zones.append(z_k)
 
     if (
         clarity_score is not None
@@ -2657,7 +3190,7 @@ CRITICAL BLIND FORENSIC RULES:
         if foreground_zone not in failed_zones:
             failed_zones.insert(FIRST_ITEM_INDEX, foreground_zone)
         override_reasons.append(
-            "[車輛結構與融合畸變攔截] 缺乏時代標誌載具、車輛仍為現代車款、雙車體融合粘連或存在失焦巨型車體遮擋"
+            "[載具結構與融合畸變攔截] 缺乏時代標誌載具/船隻、殘留現代車輛、雙車體融合粘連或存在失焦巨型車體遮擋"
         )
 
     if not pedestrians_authentic:
@@ -2670,7 +3203,8 @@ CRITICAL BLIND FORENSIC RULES:
         )
 
     # 嚴格遵守黑名單 #10：僅標記實際超高建築所屬分區，絕不連坐抹殺已合格之 SKY_CANVAS
-    if enforce_low_rise_truncation:
+    # 同步納入 DEMOLISH_TO_WATER_LEVEL 水岸/填海逆轉地貌與 EXTRUDE_HISTORICAL_MASS 空地建築還原審計
+    if enforce_envelope_and_story_audit:
         if estimated_stories > allowed_max_stories or measured_height > (
             effective_allowed_height + HEIGHT_ENVELOPE_TOLERANCE
         ):
@@ -2680,12 +3214,36 @@ CRITICAL BLIND FORENSIC RULES:
                 zone_verification_map[tallest_building_zone] = False
                 if tallest_building_zone not in failed_zones:
                     failed_zones.insert(FIRST_ITEM_INDEX, tallest_building_zone)
+            if (
+                is_waterfront_demolition
+                and TopologicalZoneType.WATER_AND_DOCKYARD.value
+                in zone_verification_map
+                and tallest_b_box["y_max_ratio"]
+                >= (
+                    _safe_float(
+                        geo_profile.get("road_top_y_ratio"),
+                        WATERFRONT_WATER_Y_TOP,
+                    )
+                    - MIN_RATIO_SPAN
+                )
+            ):
+                zone_verification_map[
+                    TopologicalZoneType.WATER_AND_DOCKYARD.value
+                ] = False
+                if (
+                    TopologicalZoneType.WATER_AND_DOCKYARD.value
+                    not in failed_zones
+                ):
+                    failed_zones.insert(
+                        FIRST_ITEM_INDEX,
+                        TopologicalZoneType.WATER_AND_DOCKYARD.value,
+                    )
             override_reasons.append(
                 f"[樓層與透視包絡攔截] {tallest_building_zone} 出現約 {estimated_stories} 層高樓 "
-                f"(高度佔比={measured_height:.2f})，超出低層證據卡上限 ({allowed_max_stories} 層 / 允許佔比<={effective_allowed_height:.2f})"
+                f"(高度佔比={measured_height:.2f})，超出低層/水岸證據卡上限 ({allowed_max_stories} 層 / 允許佔比<={effective_allowed_height:.2f})"
             )
 
-        if measured_sky < target_min_sky:
+        if enforce_low_rise_truncation and measured_sky < target_min_sky:
             t1["envelope_and_sky_compliant"] = False
             if TopologicalZoneType.SKY_CANVAS.value in zone_verification_map:
                 zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = (
@@ -2698,18 +3256,49 @@ CRITICAL BLIND FORENSIC RULES:
             override_reasons.append(
                 f"[P2 天際線不變量攔截] 實測天空可見度 ({measured_sky:.2f}) 低於要求 ({target_min_sky:.2f})"
             )
-    else:
-        t1["envelope_and_sky_compliant"] = True
-        if TopologicalZoneType.SKY_CANVAS.value in zone_verification_map:
-            zone_verification_map[TopologicalZoneType.SKY_CANVAS.value] = True
-            if TopologicalZoneType.SKY_CANVAS.value in failed_zones:
-                failed_zones.remove(TopologicalZoneType.SKY_CANVAS.value)
+    elif is_extrude_historical_mass:
+        if estimated_stories < 1 or measured_height < MIN_FACADE_VERTICAL_SPAN:
+            t1["envelope_and_sky_compliant"] = False
+            t2["architectural_typology_verified"] = False
+            if TopologicalZoneType.CENTRAL_BACKDROP.value in zone_verification_map:
+                zone_verification_map[
+                    TopologicalZoneType.CENTRAL_BACKDROP.value
+                ] = False
+                if (
+                    TopologicalZoneType.CENTRAL_BACKDROP.value
+                    not in failed_zones
+                ):
+                    failed_zones.insert(
+                        FIRST_ITEM_INDEX,
+                        TopologicalZoneType.CENTRAL_BACKDROP.value,
+                    )
+            override_reasons.append(
+                f"[空地建築還原審計攔截] EXTRUDE_HISTORICAL_MASS 未成功建構歷史建築群 "
+                f"(實測樓層={estimated_stories}層, 高度佔比={measured_height:.2f})"
+            )
 
     modern_artifacts = t1.get("modern_artifacts_detected", [])
     if modern_artifacts:
         t1["render_integrity_and_color_valid"] = False
+        for raw_az in qa_dict.get("modern_artifact_zones", []) or []:
+            az_name = _normalize_topological_zone(raw_az, "")
+            if az_name in zone_verification_map:
+                zone_verification_map[az_name] = False
+                if az_name not in failed_zones:
+                    failed_zones.append(az_name)
+        for z_item in zone_audits:
+            if not isinstance(z_item, dict):
+                continue
+            if not bool(z_item.get("zone_passed", True)):
+                z_name = _normalize_topological_zone(
+                    z_item.get("topological_zone"), ""
+                )
+                if z_name in zone_verification_map:
+                    zone_verification_map[z_name] = False
+                    if z_name not in failed_zones:
+                        failed_zones.append(z_name)
         override_reasons.append(
-            f"[現代殘留攔截] 發現未清除現代元素: {', '.join(modern_artifacts)}"
+            f"[現代殘留攔截] 發現未清除現代元素: {', '.join(str(a) for a in modern_artifacts if a is not None)}"
         )
 
     haze_washout = False
@@ -2745,7 +3334,7 @@ CRITICAL BLIND FORENSIC RULES:
                 "[CV 天空開闊度攔截] 全幅 SKY_CANVAS 淨空區天空像素佔比不足或殘留過多結構邊緣"
             )
 
-        if enforce_low_rise_truncation and not cv_rooftop_envelope_pass:
+        if enforce_envelope_and_story_audit and not cv_rooftop_envelope_pass:
             t1["envelope_and_sky_compliant"] = False
             for breach_zone in cv_envelope_breached_zones:
                 if (
@@ -2788,9 +3377,14 @@ CRITICAL BLIND FORENSIC RULES:
                 f"[CV 原圖複製攔截] 非天空分區像素變化過低 ({cv_compliance.get('under_restyled_zones', [])})，存在未重繪原圖殘留"
             )
 
+    road_scale_ok = (
+        True
+        if (is_reclaimed_to_water_or_landscape and not modern_artifacts)
+        else bool(s_id.get("road_scale_and_width_preserved", False))
+    )
     pass_identity = (
         bool(s_id.get("pass_scene_identity", False))
-        and bool(s_id.get("road_scale_and_width_preserved", False))
+        and road_scale_ok
         and bool(s_id.get("regional_urban_identity_verified", False))
         and bool(s_id.get("no_village_or_alley_degradation", False))
     )
@@ -2815,7 +3409,12 @@ CRITICAL BLIND FORENSIC RULES:
         and bool(t2.get("urban_density_and_commercial_fidelity", False))
         and bool(t2.get("signage_and_vehicles_valid", False))
     )
-    all_zones_passed = all(zone_verification_map.values())
+    all_zones_passed = (
+        bool(expected_zones)
+        and all(z in audited_zones for z in expected_zones)
+        and all(zone_verification_map.values())
+        and len(failed_zones) == ZERO_COUNT
+    )
 
     overall_pass = pass_identity and pass_t1 and pass_t2 and all_zones_passed
 
@@ -2831,7 +3430,7 @@ CRITICAL BLIND FORENSIC RULES:
         daylight_ok,
         vehicles_realistic,
         pedestrians_authentic,
-        bool(s_id.get("road_scale_and_width_preserved", False)),
+        road_scale_ok,
         bool(s_id.get("regional_urban_identity_verified", False)),
         bool(s_id.get("no_village_or_alley_degradation", False)),
         bool(t1.get("perspective_and_corridor_aligned", False)),
@@ -2853,13 +3452,9 @@ CRITICAL BLIND FORENSIC RULES:
     primary_defect = (
         "NONE"
         if overall_pass
-        else (
-            failed_zones[FIRST_ITEM_INDEX]
-            if failed_zones
-            else TopologicalZoneType.CENTRAL_BACKDROP.value
-        )
+        else (failed_zones[FIRST_ITEM_INDEX] if failed_zones else None)
     )
-    qa_dict["primary_defect_zone"] = primary_defect
+    qa_dict["primary_defect_zone"] = primary_defect or "NONE"
 
     passing_zone_count = sum(1 for v in zone_verification_map.values() if v)
     has_valid_global_foundation = (
@@ -2877,8 +3472,11 @@ CRITICAL BLIND FORENSIC RULES:
     ]
 
     error_level = "NONE" if overall_pass else "CONTENT_REJECT"
-    reasoning_list = qa_dict.get("reasoning_steps", []) + override_reasons
-    reasoning_str = " | ".join(reasoning_list)
+    raw_qa_reasoning = qa_dict.get("reasoning_steps") or []
+    reasoning_list = list(raw_qa_reasoning) + override_reasons
+    reasoning_str = " | ".join(
+        str(step) for step in reasoning_list if step is not None
+    )
 
     merged_semantic_data = (
         dict(plan_data) if isinstance(plan_data, dict) else {}
@@ -2888,9 +3486,12 @@ CRITICAL BLIND FORENSIC RULES:
     merged_semantic_data["plan_id"] = plan_id
     merged_semantic_data["schema_version"] = PLAN_SCHEMA_VERSION
     merged_semantic_data["historical_reference_applied"] = (
-        historical_reference_applied
+        effective_historical_ref_applied
     )
     merged_semantic_data["measured_hsv_saturation"] = measured_gen_saturation
+    merged_semantic_data["requires_global_reconstruction"] = (
+        global_render_failed
+    )
     merged_semantic_data["pass_validation"] = overall_pass
     merged_semantic_data["error_level"] = error_level
     merged_semantic_data["zone_verification_map"] = zone_verification_map
@@ -2902,7 +3503,7 @@ CRITICAL BLIND FORENSIC RULES:
         else f"❌ REJECT (QA得分={qa_compliance_score} | 寫實全彩={is_photorealistic} | HSV飽和度={measured_gen_saturation} | 車輛合規={vehicles_realistic} | 行人合規={pedestrians_authentic} | 未達標分區={failed_zones})"
     )
     logger.info(
-        f"⚖️ [Stage 4 三圖對照取證結果] Plan: {plan_id} (QA附歷史圖={has_ref_image} | 生成器IPAdapter實證生效={historical_reference_applied}) | "
+        f"⚖️ [Stage 4 三圖對照取證結果] Plan: {plan_id} (QA附歷史圖={has_ref_image} | 生成器IPAdapter實證生效={effective_historical_ref_applied}) | "
         f"P3場景身份: {pass_identity} | Track1幾何畫質: {pass_t1} | Track2史實密度: {pass_t2} | "
         f"實測最高樓層: {estimated_stories}層 (建築高度佔比={measured_height:.2f}) | 最終判定: {verdict_label}"
     )
@@ -2914,10 +3515,12 @@ CRITICAL BLIND FORENSIC RULES:
         "total_zone_count": len(zone_verification_map),
         "pass_scene_identity": pass_identity,
         "is_photorealistic": is_photorealistic,
+        "is_full_color": is_full_color,
         "daylight_ok": daylight_ok,
+        "requires_global_reconstruction": global_render_failed,
         "vehicles_realistic": vehicles_realistic,
         "pedestrians_authentic": pedestrians_authentic,
-        "historical_reference_applied": historical_reference_applied,
+        "historical_reference_applied": effective_historical_ref_applied,
         "measured_hsv_saturation": measured_gen_saturation,
         "measured_building_height_ratio": measured_height,
         "estimated_max_building_stories": estimated_stories,
@@ -2931,30 +3534,3 @@ CRITICAL BLIND FORENSIC RULES:
         "failed_topological_zones": failed_zones,
         "raw_semantic_data": merged_semantic_data,
     }
-
-
-# ==============================================================================
-# 9. 跨檔案相容橋接器
-# ==============================================================================
-async def evaluate_image(
-    image_bytes: bytes,
-    year: str,
-    location: str,
-    original_image_bytes: Optional[bytes] = None,
-    plan_data: Optional[Dict[str, Any]] = None,
-    reference_image_bytes: Optional[bytes] = None,
-    historical_reference_applied: bool = False,
-) -> Dict[str, Any]:
-    if original_image_bytes is not None:
-        return await verify_reconstruction_dual_track(
-            original_image_bytes=original_image_bytes,
-            generated_image_bytes=image_bytes,
-            year=year,
-            location=location,
-            plan_data=plan_data,
-            reference_image_bytes=reference_image_bytes,
-            historical_reference_applied=historical_reference_applied,
-        )
-    return await plan_historical_reconstruction(
-        image_bytes=image_bytes, year=year, location=location
-    )
