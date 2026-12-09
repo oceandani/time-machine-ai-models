@@ -15,6 +15,7 @@ from services.inference_service import (
     DEFAULT_DEPTH_CONTROLNET_STRENGTH,
     DEFAULT_IPADAPTER_END_AT,
     DEFAULT_IPADAPTER_WEIGHT,
+    ENABLE_REAL_DEPTH_PREPROCESSOR,
     MIN_ACTIVE_DEPTH_STRENGTH,
 )
 from services.vlm_service import (
@@ -25,6 +26,8 @@ from services.vlm_service import (
     HEIGHT_ENVELOPE_TOLERANCE,
     PERSPECTIVE_OUTER_ROOF_Y_RATIO,
     RATIO_MAX,
+    BackdropSkyPolicy,
+    VerticalMassPolicy,
     compute_corridor_x_bounds,
     compute_road_top_y_ratio,
 )
@@ -254,7 +257,7 @@ class DecoupledLayerTensors(TypedDict):
     prepared_base_canvas_bytes: bytes
     inpaint_noise_mask_bytes: bytes
     structural_control_map_bytes: bytes
-    depth_control_map_bytes: bytes
+    depth_control_map_bytes: Optional[bytes]
     composite_protection_mask_bytes: bytes
     lock_source_breakdown_pct: Dict[str, float]
     depth_surgery_audit: Dict[str, Any]
@@ -766,7 +769,8 @@ def _apply_four_operator_depth_surgery(
     orig_bgr: np.ndarray,
     plan_data: Dict[str, Any],
     ceiling_expand_px: int = 0,
-) -> Tuple[np.ndarray, float, float, Dict[str, Any]]:
+    enable_real_depth: bool = ENABLE_REAL_DEPTH_PREPROCESSOR,
+) -> Tuple[Optional[np.ndarray], float, float, Dict[str, Any]]:
     """
     徹底廢除硬編碼假方盒深度圖 (修復 P0-1 & P1-2)：
     基於本地 DepthAnythingV2 / MiDaS 提取之原圖真實單目深度圖，依四算子執行最小外科空間手術：
@@ -776,6 +780,20 @@ def _apply_four_operator_depth_surgery(
     3. DEMOLISH_TO_WATER_LEVEL：保留遠山脊與岸邊真實深度，僅將 GEOMORPHIC_CHANGE 區域平順為動態錨定岸線之海面斜坡。
     4. EXTRUDE_HISTORICAL_MASS：以輕量真實前景深度 (0.35/0.45) 錨定地平面。
     """
+    if not enable_real_depth and not raw_scene_depth_bytes:
+        return (
+            None,
+            MIN_ACTIVE_DEPTH_STRENGTH,
+            DEFAULT_DEPTH_CONTROLNET_END_PERCENT,
+            {
+                "real_depth_enabled": False,
+                "route_a_bypass": True,
+                "depth_surgery_valid": True,
+                "replace_zones_depth_std": 0.0,
+                "demolish_core_mean_depth": 0.0,
+            },
+        )
+
     if not raw_scene_depth_bytes:
         raise ValueError(
             "[真實深度契約攔截] 缺少由原圖提取之 raw_scene_depth_bytes，嚴禁退回假方盒深度公式！"
@@ -1093,6 +1111,7 @@ def build_unified_global_tensors(
     raw_scene_depth_bytes: Optional[bytes] = None,
     adaptive_feedback: Optional[Dict[str, Any]] = None,
     best_candidate_bytes: Optional[bytes] = None,
+    enable_real_depth: bool = ENABLE_REAL_DEPTH_PREPROCESSOR,
 ) -> DecoupledLayerTensors:
     """
     嚴格四算子契約純二值遮罩與雙 ControlNet (M-LSD + Real Monocular Depth Surgery) 張量建構器：
@@ -1225,6 +1244,7 @@ def build_unified_global_tensors(
             orig_bgr=orig_bgr,
             plan_data=plan_data,
             ceiling_expand_px=ceiling_expand_px,
+            enable_real_depth=enable_real_depth,
         )
     )
 
@@ -1340,14 +1360,17 @@ def build_unified_global_tensors(
     _, base_buf = cv2.imencode(".png", prepared_base_bgr)
     _, inpaint_buf = cv2.imencode(".png", inpaint_mask)
     _, ctrl_buf = cv2.imencode(".png", structural_map)
-    _, depth_buf = cv2.imencode(".png", depth_map)
+    depth_bytes: Optional[bytes] = None
+    if depth_map is not None:
+        _, depth_buf = cv2.imencode(".png", depth_map)
+        depth_bytes = depth_buf.tobytes()
     _, lock_buf = cv2.imencode(".png", composite_lock_mask)
 
     return {
         "prepared_base_canvas_bytes": base_buf.tobytes(),
         "inpaint_noise_mask_bytes": inpaint_buf.tobytes(),
         "structural_control_map_bytes": ctrl_buf.tobytes(),
-        "depth_control_map_bytes": depth_buf.tobytes(),
+        "depth_control_map_bytes": depth_bytes,
         "composite_protection_mask_bytes": lock_buf.tobytes(),
         "lock_source_breakdown_pct": lock_source_breakdown_pct,
         "depth_surgery_audit": depth_surgery_audit,
@@ -1411,6 +1434,7 @@ def build_targeted_repair_tensors(
     failed_topological_zones: List[str],
     raw_scene_depth_bytes: Optional[bytes] = None,
     target_single_zone: Optional[str] = None,
+    enable_real_depth: bool = ENABLE_REAL_DEPTH_PREPROCESSOR,
 ) -> DecoupledLayerTensors:
     canvas_bgr = cv2.imdecode(
         np.frombuffer(current_canvas_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -1462,6 +1486,7 @@ def build_targeted_repair_tensors(
         raw_scene_depth_bytes=raw_scene_depth_bytes,
         orig_bgr=orig_bgr,
         plan_data=plan_data,
+        enable_real_depth=enable_real_depth,
     )
 
     ordered_targets: List[str] = []
@@ -1626,7 +1651,11 @@ def build_targeted_repair_tensors(
     )
     protected_ratio = 1.0 - rewrite_ratio
 
-    rec_depth_strength = DEPTH_STRENGTH_TARGETED_REPAIR
+    rec_depth_strength = (
+        DEPTH_STRENGTH_TARGETED_REPAIR
+        if enable_real_depth and depth_map is not None
+        else MIN_ACTIVE_DEPTH_STRENGTH
+    )
     rec_depth_end_pct = DEPTH_END_PCT_TARGETED_REPAIR
 
     base_ipa_weight = float(
@@ -1646,14 +1675,17 @@ def build_targeted_repair_tensors(
     _, base_buf = cv2.imencode(".png", canvas_bgr)
     _, inpaint_buf = cv2.imencode(".png", binary_repair_mask)
     _, ctrl_buf = cv2.imencode(".png", structural_map)
-    _, depth_buf = cv2.imencode(".png", depth_map)
+    depth_bytes: Optional[bytes] = None
+    if depth_map is not None:
+        _, depth_buf = cv2.imencode(".png", depth_map)
+        depth_bytes = depth_buf.tobytes()
     _, lock_buf = cv2.imencode(".png", composite_lock_mask)
 
     return {
         "prepared_base_canvas_bytes": base_buf.tobytes(),
         "inpaint_noise_mask_bytes": inpaint_buf.tobytes(),
         "structural_control_map_bytes": ctrl_buf.tobytes(),
-        "depth_control_map_bytes": depth_buf.tobytes(),
+        "depth_control_map_bytes": depth_bytes,
         "composite_protection_mask_bytes": lock_buf.tobytes(),
         "lock_source_breakdown_pct": lock_source_breakdown_pct,
         "depth_surgery_audit": depth_surgery_audit,
@@ -2094,6 +2126,7 @@ def _evaluate_three_side_rooftop_envelope(
     gen_raw_sky_mask: np.ndarray,
     sky_eval_mask: np.ndarray,
     geo_profile: Dict[str, Any],
+    vertical_policy: str = "",
 ) -> Tuple[bool, List[str], Dict[str, float], Dict[str, float]]:
     """
     三側獨立屋頂線與建築高度包絡檢核 (堵死「天空佔比 60.7% 不等於單側 8 層樓合格」盲點)：
@@ -2114,10 +2147,19 @@ def _evaluate_three_side_rooftop_envelope(
             "max_architecture_height_ratio", DEFAULT_HISTORICAL_CEILING_RATIO
         )
     )
-    max_wing_h = float(
-        geo_profile.get(
-            "outer_wing_max_height_ratio",
-            round(RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, ROUND_DIGITS_FOUR),
+    is_waterfront_demolition = (
+        vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
+    )
+    max_wing_h = (
+        max_central_h
+        if is_waterfront_demolition
+        else float(
+            geo_profile.get(
+                "outer_wing_max_height_ratio",
+                round(
+                    RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, ROUND_DIGITS_FOUR
+                ),
+            )
         )
     )
 
@@ -2236,8 +2278,9 @@ def evaluate_geometric_compliance(
     vertical_policy = policy_matrix.get("vertical_mass_policy", "")
 
     enforce_low_rise_check = (
-        backdrop_policy == "RELEASE_UPPER_SKY"
-        or vertical_policy == "TRUNCATE_TO_LOW_RISE"
+        backdrop_policy == BackdropSkyPolicy.RELEASE_UPPER_SKY.value
+        or vertical_policy == VerticalMassPolicy.TRUNCATE_TO_LOW_RISE.value
+        or vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
     )
 
     max_arch_ratio = float(
@@ -2304,6 +2347,7 @@ def evaluate_geometric_compliance(
             gen_raw_sky_mask=gen_raw_sky_mask,
             sky_eval_mask=sky_eval_mask,
             geo_profile=geo_profile,
+            vertical_policy=vertical_policy,
         )
         for breach_z in cv_envelope_breached_zones:
             if breach_z not in failed_zones:

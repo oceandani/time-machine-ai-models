@@ -32,27 +32,34 @@ from core.job_manager import JobManager
 from core.logging import logger
 from services.inference_service import (
     ENABLE_IPADAPTER,
+    ENABLE_REAL_DEPTH_PREPROCESSOR,
     FIXED_DEBUG_SEED,
+    HTTP_STATUS_INTERNAL_ERROR,
+    HTTP_STATUS_SERVICE_UNAVAILABLE,
+    HTTP_STATUS_UNPROCESSABLE_ENTITY,
     MIN_ACTIVE_DEPTH_STRENGTH,
     MODE_ISOLATION_OFF,
     MODE_STRICT_REQUIRED,
     PIPELINE_VERSION_TAG,
     STRICT_ENFORCEMENT_ACTIVE,
     VISUAL_REFERENCE_MODE,
+    _resolve_int_env,
+    _sanitize_sensitive_log_text,
     extract_real_scene_depth_map,
     run_comfyui_global_rebuild,
 )
 from services.vlm_service import (
     DEFAULT_ESTIMATED_STORIES,
     DEFAULT_FALLBACK_HEIGHT_RATIO,
+    DEFAULT_HISTORICAL_CEILING_RATIO,
     DEFAULT_LOW_RISE_MAX_STORIES,
     HEIGHT_ENVELOPE_TOLERANCE,
-    LEGACY_COORD_SCALE,
     MIN_PASSING_CLARITY_SCORE,
     PERSPECTIVE_OUTER_ROOF_Y_RATIO,
     RATIO_MAX,
     BackdropSkyPolicy,
     PerspectivePolicy,
+    SurfaceTopoPolicy,
     VerticalMassPolicy,
     plan_historical_reconstruction,
     verify_reconstruction_dual_track,
@@ -72,8 +79,14 @@ SCORE_ROUND_DIGITS = 2
 RATIO_ROUND_DIGITS = 4
 
 MIN_CORRECTION_PASSES_FLOOR = 1
-DEFAULT_MAX_CORRECTION_PASSES = max(
-    MIN_CORRECTION_PASSES_FLOOR, int(os.getenv("MAX_CORRECTION_PASSES", "1"))
+MAX_CORRECTION_PASSES_CEILING = 5
+DEFAULT_MAX_CORRECTION_PASSES = min(
+    MAX_CORRECTION_PASSES_CEILING,
+    _resolve_int_env(
+        "MAX_CORRECTION_PASSES",
+        MIN_CORRECTION_PASSES_FLOOR,
+        min_val=MIN_CORRECTION_PASSES_FLOOR,
+    ),
 )
 
 # 嚴格對齊 SD 1.5 CLIP 第 1 區塊 (77 - 2 BOS/EOS = 75 content tokens)
@@ -118,7 +131,6 @@ REDUNDANT_DAYLIGHT_PHRASE_PATTERN = (
 PARENTHETICAL_DETAIL_PATTERN = r"\s*\([^)]*\)"
 
 MIN_REPAIR_PROMPT_SEGMENTS_FLOOR = 2
-DEFAULT_ROUTE_TIER = 2
 ZERO_TOLERANCE_FLOAT = 0.0
 
 INITIAL_BEST_SCORE_SENTINEL = -1.0
@@ -127,9 +139,13 @@ QA_SCORE_WEIGHT = 0.75
 CLARITY_SCORE_WEIGHT = 0.25
 MAX_STORY_ERROR_SENTINEL = 999
 
-HTTP_STATUS_UNPROCESSABLE_ENTITY = 422
-HTTP_STATUS_INTERNAL_ERROR = 500
-HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+DEFAULT_MAX_PROTECTED_LEAK_MSE = 3.5
+DEFAULT_MIN_STRUCTURE_REWRITE_STD = 12.0
+DEFAULT_MIN_SKY_REWRITE_STD = 4.0
+LOW_TEXTURE_REWRITE_ZONES: Tuple[str, ...] = (
+    "SKY_CANVAS",
+    "WATER_AND_DOCKYARD",
+)
 
 DEFAULT_OUTER_WING_MAX_HEIGHT_RATIO = round(
     RATIO_MAX - PERSPECTIVE_OUTER_ROOF_Y_RATIO, RATIO_ROUND_DIGITS
@@ -157,6 +173,39 @@ ARCHIVAL_DOCUMENTARY_QUALITY_NEG = (
 SKY_ISOLATION_NEGATIVE_PREFIX = (
     "buildings, skyscrapers, high-rise towers, spires, rooftops, architecture, billboards, neon signs, wires, "
 )
+
+
+def _sanitize_report_payload(value: Any) -> Any:
+    """遞迴對寫入 HTTP 422 法證報告與日誌之字串、清單、元組與字典執行零信任敏感資訊脫敏。"""
+    if isinstance(value, str):
+        return _sanitize_sensitive_log_text(value)
+    if isinstance(value, list):
+        return [_sanitize_report_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_report_payload(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _sanitize_report_payload(v) for k, v in value.items()}
+    return value
+
+
+def _safe_int(val: Any, default: int) -> int:
+    """安全轉換整數：當欄位為 None、布林值或非法字串時回退預設常數，杜絕 TypeError。"""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    """安全轉換浮點數：當欄位為 None、布林值或非法字串時回退預設常數，杜絕 TypeError。"""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _estimate_clip_token_count(text: str) -> int:
@@ -187,8 +236,6 @@ def _deduplicate_text_against_context(
             REDUNDANT_DAYLIGHT_PHRASE_PATTERN, "", text, flags=re.IGNORECASE
         )
 
-    prep_alt = "|".join(OBJECT_TAKING_PREPOSITIONS)
-
     for phrase in context_phrases:
         p_key = phrase.lower()
         is_year_phrase = bool(re.match(YEAR_DECADE_PHRASE_REGEX, p_key))
@@ -200,9 +247,6 @@ def _deduplicate_text_against_context(
             if is_year_phrase:
                 text = re.sub(plain_pat, "", text, flags=re.IGNORECASE)
             else:
-                protected_pat = (
-                    rf"(?<!\b(?:{prep_alt})\s)(?<![-\w]){re.escape(phrase)}(?![-\w])"
-                )
                 # Python re 不支援變長後行斷言，改用回調檢查前綴詞
                 def _replace_if_unprotected(match: re.Match) -> str:
                     prefix = text[: match.start()].rstrip().lower()
@@ -321,11 +365,28 @@ def _compile_five_slot_budgeted_prompt(
         ZERO_COUNT, max_total_tokens - separator_tokens
     )
 
-    # 第一階段：按保底配額分配，回收未用餘額
+    # 第一階段：按保底配額分配（若可用內容配額低於總保底線則按權重等比縮放，避免後序槽位獲配 0 token），回收未用餘額
+    total_guaranteed_quota = sum(
+        SLOT_GUARANTEED_TOKEN_QUOTAS[s] for s in active_slots
+    )
     allocated: Dict[str, int] = {}
     surplus_pool = available_content_tokens
     for slot_name in active_slots:
-        floor_quota = SLOT_GUARANTEED_TOKEN_QUOTAS[slot_name]
+        base_quota = SLOT_GUARANTEED_TOKEN_QUOTAS[slot_name]
+        if (
+            total_guaranteed_quota > ZERO_COUNT
+            and available_content_tokens < total_guaranteed_quota
+        ):
+            scaled_quota = int(
+                (base_quota * available_content_tokens) / total_guaranteed_quota
+            )
+            floor_quota = (
+                max(NEXT_ITEM_OFFSET, scaled_quota)
+                if available_content_tokens >= len(active_slots)
+                else scaled_quota
+            )
+        else:
+            floor_quota = base_quota
         take = min(needed_tokens[slot_name], floor_quota, surplus_pool)
         allocated[slot_name] = take
         surplus_pool -= take
@@ -686,6 +747,18 @@ class SemanticRouter:
         if not pedestrian_slot:
             pedestrian_slot = f"local pedestrians in authentic {year} period attire".strip()
 
+        if remediation_directives:
+            cleaned_directives = [
+                str(d).strip() for d in remediation_directives if str(d).strip()
+            ]
+            if cleaned_directives:
+                primary_remediation = cleaned_directives[FIRST_ITEM_INDEX]
+                arch_slot = (
+                    f"{arch_slot}, {primary_remediation}"
+                    if arch_slot
+                    else primary_remediation
+                )
+
         compiled = _compile_five_slot_budgeted_prompt(
             slot_texts={
                 "spatial": spatial_slot,
@@ -774,50 +847,15 @@ class SemanticRouter:
         compiled["negative_prompt"] = ARCHIVAL_DOCUMENTARY_QUALITY_NEG
         return compiled
 
-    @classmethod
-    def determine_route(cls, semantic_data: Dict[str, Any]) -> Dict[str, Any]:
-        directives = cls.compile_global_synthesis_directives(
-            semantic_data, year="", location=""
-        )
-        protected_bboxes = [
-            z["bbox"]
-            for z in semantic_data.get("protected_zones", [])
-            if isinstance(z, dict) and "bbox" in z
-        ]
-        default_strategy = (
-            f"{PIPELINE_VERSION_TAG.upper().replace('.', '_')}_REAL_DEPTH_CLOSED_LOOP"
-        )
-        return {
-            "tier": DEFAULT_ROUTE_TIER,
-            "target_bboxes": [
-                [
-                    ZERO_COUNT,
-                    ZERO_COUNT,
-                    LEGACY_COORD_SCALE,
-                    LEGACY_COORD_SCALE,
-                ]
-            ],
-            "protected_bboxes": protected_bboxes,
-            "strategy_name": semantic_data.get(
-                "primary_archetype", default_strategy
-            ),
-            "prompts": {
-                "pos": directives["positive_prompt"],
-                "neg": directives["negative_prompt"],
-            },
-            "geography": semantic_data.get("geography_profile", {}),
-        }
-
-
 # ==============================================================================
 # 4. 全地貌真實深度手術閉環調度器 & P0 終局守門員 (AgentService)
 # ==============================================================================
 class AgentService:
     MAX_CORRECTION_PASSES = DEFAULT_MAX_CORRECTION_PASSES
 
-    MAX_PROTECTED_LEAK_MSE = 3.5
-    MIN_STRUCTURE_REWRITE_STD = 12.0
-    MIN_SKY_REWRITE_STD = 4.0
+    MAX_PROTECTED_LEAK_MSE = DEFAULT_MAX_PROTECTED_LEAK_MSE
+    MIN_STRUCTURE_REWRITE_STD = DEFAULT_MIN_STRUCTURE_REWRITE_STD
+    MIN_SKY_REWRITE_STD = DEFAULT_MIN_SKY_REWRITE_STD
 
     def __init__(self, job_manager: JobManager):
         self.job_manager = job_manager
@@ -830,7 +868,7 @@ class AgentService:
         base_bytes: bytes,
         mask_bytes: bytes,
         ctrl_bytes: bytes,
-        depth_bytes: bytes,
+        depth_bytes: Optional[bytes],
         rewrite_ratio: float,
         allowed_max_repair_ratio: float,
         mask_stats: Dict[str, Any],
@@ -846,17 +884,23 @@ class AgentService:
             Image.open(io.BytesIO(base_bytes)) as b_img,
             Image.open(io.BytesIO(mask_bytes)) as m_img,
             Image.open(io.BytesIO(ctrl_bytes)) as c_img,
-            Image.open(io.BytesIO(depth_bytes)) as d_img,
         ):
-            if (
-                b_img.size != m_img.size
-                or b_img.size != c_img.size
-                or b_img.size != d_img.size
-            ):
+            if b_img.size != m_img.size or b_img.size != c_img.size:
                 raise ValueError(
                     f"[P2 前置檢查失敗] 張量尺寸不對齊: Base={b_img.size}, Mask={m_img.size}, "
-                    f"Ctrl={c_img.size}, Depth={d_img.size}"
+                    f"Ctrl={c_img.size}"
                 )
+            if ENABLE_REAL_DEPTH_PREPROCESSOR:
+                if depth_bytes is None:
+                    raise ValueError(
+                        f"[P2 前置檢查失敗] Pass {pass_num} 已啟用真實深度但缺少 depth_bytes！"
+                    )
+                with Image.open(io.BytesIO(depth_bytes)) as d_img:
+                    if b_img.size != d_img.size:
+                        raise ValueError(
+                            f"[P2 前置檢查失敗] 張量尺寸不對齊: Base={b_img.size}, Mask={m_img.size}, "
+                            f"Ctrl={c_img.size}, Depth={d_img.size}"
+                        )
 
         if not bool(mask_stats.get("dimensions_aligned", False)):
             raise ValueError(
@@ -870,8 +914,8 @@ class AgentService:
             )
 
         lock_breakdown = mask_stats.get("lock_source_breakdown_pct", {})
-        demolish_unexpected_pct = float(
-            lock_breakdown.get("demolish_unexpected_pct", ZERO_TOLERANCE_FLOAT)
+        demolish_unexpected_pct = _safe_float(
+            lock_breakdown.get("demolish_unexpected_pct"), ZERO_TOLERANCE_FLOAT
         )
         if demolish_unexpected_pct > ZERO_TOLERANCE_FLOAT:
             raise ValueError(
@@ -886,8 +930,10 @@ class AgentService:
                     f"超出允許上限 ({allowed_max_repair_ratio * PERCENTAGE_SCALE:.1f}%)！"
                 )
 
-        # 維度 2：真實單目深度手術有效契約 (驗證 DEMOLISH 已歸零且 REPLACE 具真實 3D 凹凸層次)
-        if not bool(depth_surgery_audit.get("depth_surgery_valid", False)):
+        # 維度 2：真實單目深度手術有效契約 (僅於 ENABLE_REAL_DEPTH_PREPROCESSOR=True 時啟用，路線 A 跳過)
+        if ENABLE_REAL_DEPTH_PREPROCESSOR and not bool(
+            depth_surgery_audit.get("depth_surgery_valid", False)
+        ):
             raise ValueError(
                 f"[真實深度手術契約攔截] Pass {pass_num} 深度手術未達標，拒絕退回假平盒或未削頂狀態: "
                 f"{depth_surgery_audit}"
@@ -954,7 +1000,10 @@ class AgentService:
         color_reference_bytes = plan_eval.pop("color_reference_bytes", None)
         input_is_daylight = bool(plan_eval.pop("input_is_daylight", True))
         self.job_manager.save_metadata(
-            job_id, STAGE_ZERO_PASS_NUM, "qa_result.json", plan_eval
+            job_id,
+            STAGE_ZERO_PASS_NUM,
+            "qa_result.json",
+            _sanitize_report_payload(plan_eval),
         )
 
         # 僅於非隔離模式 (ENABLE_IPADAPTER=True) 時才準備送入 Node 16 之參考圖 (黑名單 #5)
@@ -981,22 +1030,48 @@ class AgentService:
         requires_direct_archival_ref = (
             plan_data.get("grounding_mode") == "DIRECT_ARCHIVAL_EVIDENCE"
         )
-        allowed_max_stories = int(
-            plan_data.get("max_historical_stories", DEFAULT_LOW_RISE_MAX_STORIES)
+        allowed_max_stories = _safe_int(
+            plan_data.get("max_historical_stories"), DEFAULT_LOW_RISE_MAX_STORIES
         )
         policy_matrix = plan_data.get("policy_matrix", {})
         geo_profile = plan_data.get("geography_profile", {})
-        outer_wing_max_height = float(
-            geo_profile.get(
-                "outer_wing_max_height_ratio",
-                DEFAULT_OUTER_WING_MAX_HEIGHT_RATIO,
-            )
+        perspective_policy = policy_matrix.get("perspective_policy", "")
+        vertical_policy = policy_matrix.get("vertical_mass_policy", "")
+        surface_topo_policy = policy_matrix.get("surface_topo_policy", "")
+        backdrop_policy = policy_matrix.get("backdrop_sky_policy", "")
+        outer_wing_max_height = _safe_float(
+            geo_profile.get("outer_wing_max_height_ratio"),
+            DEFAULT_OUTER_WING_MAX_HEIGHT_RATIO,
+        )
+        target_max_height = _safe_float(
+            geo_profile.get("max_architecture_height_ratio"),
+            DEFAULT_HISTORICAL_CEILING_RATIO,
+        )
+        is_waterfront_demolition = (
+            vertical_policy == VerticalMassPolicy.DEMOLISH_TO_WATER_LEVEL.value
         )
         enforce_low_rise_truncation = (
-            policy_matrix.get("backdrop_sky_policy")
-            == BackdropSkyPolicy.RELEASE_UPPER_SKY.value
-            or policy_matrix.get("vertical_mass_policy")
-            == VerticalMassPolicy.TRUNCATE_TO_LOW_RISE.value
+            backdrop_policy == BackdropSkyPolicy.RELEASE_UPPER_SKY.value
+            or vertical_policy == VerticalMassPolicy.TRUNCATE_TO_LOW_RISE.value
+        )
+        enforce_envelope_and_story_audit = (
+            enforce_low_rise_truncation or is_waterfront_demolition
+        )
+        effective_height_ceiling = (
+            target_max_height
+            if is_waterfront_demolition
+            else outer_wing_max_height
+        )
+        is_reclaimed_to_water_or_landscape = (
+            is_waterfront_demolition
+            or surface_topo_policy
+            == SurfaceTopoPolicy.RECONSTRUCT_DOCKYARD_INFRA.value
+            or (
+                perspective_policy
+                == PerspectivePolicy.ALIGN_LANDMARK_VIEWPOINT.value
+                and surface_topo_policy
+                != SurfaceTopoPolicy.RESTYLE_BILLBOARDS_FACADE.value
+            )
         )
 
         initial_error_level = plan_eval.get("error_level", "CONTENT_REJECT")
@@ -1028,22 +1103,31 @@ class AgentService:
                 {"alerts": human_alerts},
             )
 
-        # Stage 1.5: 單次提取原圖真實單目深度圖並原子快取 (徹底取代假方盒深度圖，零改動主工作流 JSON)
-        logger.info(
-            f"[{job_id}] 🧭 [Stage 1.5] 提取原圖真實 3D 單目深度圖供全地貌四算子空間手術..."
-        )
-        depth_extract_result = extract_real_scene_depth_map(
-            input_image_path=processed_input_path
-        )
-        raw_scene_depth_bytes = depth_extract_result["depth_image_bytes"]
-        depth_preprocessor_used = depth_extract_result["preprocessor_used"]
-        depth_ckpt_used = depth_extract_result["ckpt_used"]
-        self.job_manager.save_image(
-            job_id,
-            STAGE_ZERO_PASS_NUM,
-            "raw_scene_depth.png",
-            raw_scene_depth_bytes,
-        )
+        # Stage 1.5: 單次提取原圖真實單目深度圖並原子快取 (路線 A 關閉時完全跳過，防止觸發 HTTP 503)
+        raw_scene_depth_bytes: Optional[bytes] = None
+        depth_preprocessor_used: Optional[str] = None
+        depth_ckpt_used: Optional[str] = None
+        if ENABLE_REAL_DEPTH_PREPROCESSOR:
+            logger.info(
+                f"[{job_id}] 🧭 [Stage 1.5] 提取原圖真實 3D 單目深度圖供全地貌四算子空間手術..."
+            )
+            depth_extract_result = extract_real_scene_depth_map(
+                input_image_path=processed_input_path
+            )
+            raw_scene_depth_bytes = depth_extract_result["depth_image_bytes"]
+            depth_preprocessor_used = depth_extract_result["preprocessor_used"]
+            depth_ckpt_used = depth_extract_result["ckpt_used"]
+            self.job_manager.save_image(
+                job_id,
+                STAGE_ZERO_PASS_NUM,
+                "raw_scene_depth.png",
+                raw_scene_depth_bytes,
+            )
+        else:
+            logger.info(
+                f"[{job_id}] 🧭 [Stage 1.5] 路線 A (ENABLE_REAL_DEPTH_PREPROCESSOR=False)，"
+                "跳過 ComfyUI 線上真實深度提取，設定 raw_scene_depth_bytes=None。"
+            )
 
         remediation_directives: List[str] = []
         failed_region_ids: List[str] = []
@@ -1051,10 +1135,14 @@ class AgentService:
         verified_passing_zones: List[str] = []
         already_repaired_zones: List[str] = []
         primary_defect_zone: str = "NONE"
+        requires_global_reconstruction: bool = False
         global_retry_count: int = ZERO_COUNT
         last_stories_exceeded: bool = False
 
         final_qa_passed: bool = False
+        microgate_rejected_passes: List[int] = []
+        last_microgate_reason: str = ""
+        last_microgate_rejected_snapshot: Dict[str, Any] = {}
         last_qa_eval: Dict[str, Any] = {}
         last_execution_audit: Dict[str, Any] = {}
         last_mask_stats: Dict[str, Any] = {}
@@ -1070,13 +1158,34 @@ class AgentService:
                 pass_num == FIRST_PASS_NUM
                 or snapshot_manager.best_candidate_bytes is None
                 or not snapshot_manager.best_has_valid_foundation
+                or requires_global_reconstruction
+                or not failed_topological_zones
             ):
                 mode_label = "ANCHORED_GLOBAL_CANDIDATE"
                 is_global_pass = True
+                already_repaired_zones = []
+                is_clean_slate_global_rebuild = (
+                    global_retry_count == ZERO_COUNT
+                    or snapshot_manager.best_candidate_bytes is None
+                    or not snapshot_manager.best_has_valid_foundation
+                    or requires_global_reconstruction
+                )
+                if is_clean_slate_global_rebuild:
+                    verified_passing_zones = []
+                effective_global_verified_zones = (
+                    []
+                    if is_clean_slate_global_rebuild
+                    else verified_passing_zones
+                )
+                effective_global_best_candidate = (
+                    None
+                    if is_clean_slate_global_rebuild
+                    else snapshot_manager.best_candidate_bytes
+                )
                 adaptive_feedback = {
                     "retry_index": global_retry_count,
                     "stories_exceeded": last_stories_exceeded,
-                    "verified_passing_zones": verified_passing_zones,
+                    "verified_passing_zones": effective_global_verified_zones,
                 }
                 directives = SemanticRouter.compile_global_synthesis_directives(
                     plan_data=plan_data,
@@ -1089,7 +1198,8 @@ class AgentService:
                     plan_data=plan_data,
                     raw_scene_depth_bytes=raw_scene_depth_bytes,
                     adaptive_feedback=adaptive_feedback,
-                    best_candidate_bytes=snapshot_manager.best_candidate_bytes,
+                    best_candidate_bytes=effective_global_best_candidate,
+                    enable_real_depth=ENABLE_REAL_DEPTH_PREPROCESSOR,
                 )
                 global_retry_count += NEXT_ITEM_OFFSET
             else:
@@ -1109,6 +1219,7 @@ class AgentService:
                     failed_topological_zones=failed_topological_zones,
                     raw_scene_depth_bytes=raw_scene_depth_bytes,
                     target_single_zone=selected_zone,
+                    enable_real_depth=ENABLE_REAL_DEPTH_PREPROCESSOR,
                 )
                 repaired_now = tensors["repaired_topological_zones"]
                 for rz in repaired_now:
@@ -1125,17 +1236,23 @@ class AgentService:
             prepared_base_bytes = tensors["prepared_base_canvas_bytes"]
             inpaint_mask_bytes = tensors["inpaint_noise_mask_bytes"]
             ctrl_map_bytes = tensors["structural_control_map_bytes"]
-            depth_map_bytes = tensors["depth_control_map_bytes"]
+            depth_map_bytes = (
+                tensors.get("depth_control_map_bytes")
+                if ENABLE_REAL_DEPTH_PREPROCESSOR
+                else None
+            )
             lock_mask_bytes = tensors["composite_protection_mask_bytes"]
             lock_source_breakdown = tensors["lock_source_breakdown_pct"]
             depth_surgery_audit = tensors["depth_surgery_audit"]
-            last_depth_surgery_audit = depth_surgery_audit
+            pass_depth_surgery_audit = depth_surgery_audit
             effective_denoise = tensors["recommended_denoise"]
             effective_ctrl_strength = tensors["recommended_controlnet_strength"]
             effective_ctrl_end_pct = tensors["recommended_controlnet_end_percent"]
-            effective_depth_strength = tensors[
-                "recommended_depth_controlnet_strength"
-            ]
+            effective_depth_strength = (
+                tensors["recommended_depth_controlnet_strength"]
+                if ENABLE_REAL_DEPTH_PREPROCESSOR
+                else MIN_ACTIVE_DEPTH_STRENGTH
+            )
             effective_depth_end_pct = tensors[
                 "recommended_depth_controlnet_end_percent"
             ]
@@ -1156,7 +1273,7 @@ class AgentService:
                 plan_data=plan_data,
                 lock_source_breakdown_pct=lock_source_breakdown,
             )
-            last_mask_stats = mask_stats
+            pass_mask_stats = mask_stats
             self.job_manager.save_image(
                 job_id, pass_num, "debug_mask_overlay.png", mask_overlay_bytes
             )
@@ -1211,7 +1328,11 @@ class AgentService:
                 job_id, pass_num, "structural_control_map.png", ctrl_map_bytes
             )
             depth_map_path: Optional[str] = None
-            if effective_depth_strength > MIN_ACTIVE_DEPTH_STRENGTH:
+            if (
+                ENABLE_REAL_DEPTH_PREPROCESSOR
+                and depth_map_bytes is not None
+                and effective_depth_strength > MIN_ACTIVE_DEPTH_STRENGTH
+            ):
                 depth_map_path = self.job_manager.save_image(
                     job_id, pass_num, "depth_control_map.png", depth_map_bytes
                 )
@@ -1239,8 +1360,14 @@ class AgentService:
                 neg_prompt=directives["negative_prompt"],
                 controlnet_image_path=ctrl_map_path,
                 controlnet_end_percent=effective_ctrl_end_pct,
-                depth_image_path=depth_map_path,
-                depth_controlnet_strength=effective_depth_strength,
+                depth_image_path=(
+                    depth_map_path if ENABLE_REAL_DEPTH_PREPROCESSOR else None
+                ),
+                depth_controlnet_strength=(
+                    effective_depth_strength
+                    if ENABLE_REAL_DEPTH_PREPROCESSOR
+                    else MIN_ACTIVE_DEPTH_STRENGTH
+                ),
                 depth_controlnet_end_percent=effective_depth_end_pct,
                 reference_image_path=ipadapter_ref_path,
                 ipadapter_weight=effective_ipa_weight,
@@ -1312,7 +1439,7 @@ class AgentService:
                 ],
                 "dropped_prompt_clauses": directives["dropped_prompt_clauses"],
             }
-            last_execution_audit = execution_audit
+            pass_execution_audit = execution_audit
 
             color_stabilized_gen_bytes = stabilize_archival_color_grading(
                 target_image_bytes=raw_gen_bytes,
@@ -1361,7 +1488,11 @@ class AgentService:
 
             min_required_std = (
                 self.MIN_SKY_REWRITE_STD
-                if repaired_zones == ["SKY_CANVAS"]
+                if (
+                    len(repaired_zones) == NEXT_ITEM_OFFSET
+                    and repaired_zones[FIRST_ITEM_INDEX]
+                    in LOW_TEXTURE_REWRITE_ZONES
+                )
                 else self.MIN_STRUCTURE_REWRITE_STD
             )
 
@@ -1369,6 +1500,17 @@ class AgentService:
                 post_protected_mse >= ZERO_TOLERANCE_FLOAT
                 and post_protected_mse > self.MAX_PROTECTED_LEAK_MSE
             ) or rewrite_std < min_required_std:
+                microgate_rejected_passes.append(pass_num)
+                last_microgate_reason = (
+                    f"Pass {pass_num} 遭 Micro-Gate 攔截 "
+                    f"(保護區洩漏 MSE={post_protected_mse:.2f} > 上限 {self.MAX_PROTECTED_LEAK_MSE} "
+                    f"或核心重繪 StdDev={rewrite_std:.2f} < 門檻 {min_required_std})"
+                )
+                last_microgate_rejected_snapshot = {
+                    "execution_audit": pass_execution_audit,
+                    "mask_stats": pass_mask_stats,
+                    "depth_surgery_audit": pass_depth_surgery_audit,
+                }
                 self.job_manager.save_image(
                     job_id,
                     pass_num,
@@ -1393,7 +1535,6 @@ class AgentService:
                 plan_data=plan_data,
                 original_bytes=original_standardized_bytes,
             )
-            last_cv_compliance = cv_compliance
             cv_sky_openness_pass = bool(
                 cv_compliance.get(
                     "cv_sky_openness_pass",
@@ -1409,8 +1550,8 @@ class AgentService:
             cv_measured_heights = cv_compliance.get(
                 "cv_measured_building_height_by_side", {}
             )
-            cv_upper_sky_ratio = float(
-                cv_compliance.get("upper_sky_pixel_ratio", ZERO_TOLERANCE_FLOAT)
+            cv_upper_sky_ratio = _safe_float(
+                cv_compliance.get("upper_sky_pixel_ratio"), ZERO_TOLERANCE_FLOAT
             )
             clarity_score = compute_candidate_clarity_score(composited_bytes)
             logger.info(
@@ -1438,6 +1579,20 @@ class AgentService:
                 reference_image_bytes=reference_image_bytes,
                 historical_reference_applied=historical_reference_applied,
             )
+            qa_error_level = qa_eval.get("error_level", "")
+            if qa_error_level == "SYSTEM_FATAL":
+                raise HTTPException(
+                    status_code=HTTP_STATUS_INTERNAL_ERROR,
+                    detail="Stage 4 雙軌品管視覺審計系統配置錯誤",
+                )
+            if (
+                qa_error_level == "SYSTEM_WARNING_SKIP"
+                or qa_eval.get("service_unavailable") is True
+            ):
+                raise HTTPException(
+                    status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                    detail="Stage 4 雙軌品管視覺審計服務暫時無法回應，請稍後重試。",
+                )
             qa_eval["execution_audit"] = execution_audit
             qa_eval["mask_audit_stats"] = mask_stats
             qa_eval["cv_geometric_audit"] = cv_compliance
@@ -1463,8 +1618,8 @@ class AgentService:
                     FIRST_ITEM_INDEX
                 ]
 
-            qa_score = float(
-                qa_eval.get("qa_compliance_score", ZERO_TOLERANCE_FLOAT)
+            qa_score = _safe_float(
+                qa_eval.get("qa_compliance_score"), ZERO_TOLERANCE_FLOAT
             )
             measured_hsv_sat = qa_eval.get("measured_hsv_saturation")
             passing_zone_count = sum(
@@ -1475,32 +1630,34 @@ class AgentService:
             has_valid_foundation = bool(
                 qa_eval.get("has_valid_global_foundation", False)
             )
-            estimated_stories = int(
-                qa_eval.get(
-                    "estimated_max_building_stories", DEFAULT_ESTIMATED_STORIES
-                )
+            requires_global_reconstruction = bool(
+                qa_eval.get("requires_global_reconstruction", False)
             )
-            measured_height = float(
-                qa_eval.get(
-                    "measured_building_height_ratio",
-                    DEFAULT_FALLBACK_HEIGHT_RATIO,
-                )
+            estimated_stories = _safe_int(
+                qa_eval.get("estimated_max_building_stories"),
+                DEFAULT_ESTIMATED_STORIES,
+            )
+            measured_height = _safe_float(
+                qa_eval.get("measured_building_height_ratio"),
+                DEFAULT_FALLBACK_HEIGHT_RATIO,
             )
             story_error = (
                 max(ZERO_COUNT, estimated_stories - allowed_max_stories)
-                if enforce_low_rise_truncation
+                if enforce_envelope_and_story_audit
                 else ZERO_COUNT
             )
-            last_stories_exceeded = enforce_low_rise_truncation and (
+            last_stories_exceeded = enforce_envelope_and_story_audit and (
                 estimated_stories > allowed_max_stories
                 or measured_height
-                > (outer_wing_max_height + HEIGHT_ENVELOPE_TOLERANCE)
+                > (effective_height_ceiling + HEIGHT_ENVELOPE_TOLERANCE)
                 or not cv_rooftop_envelope_pass
             )
 
-            verified_passing_zones = [
-                z_k for z_k, z_ok in merged_zone_map.items() if z_ok
-            ]
+            verified_passing_zones = (
+                []
+                if (not has_valid_foundation or requires_global_reconstruction)
+                else [z_k for z_k, z_ok in merged_zone_map.items() if z_ok]
+            )
 
             dual_qa_detail = qa_eval.get("raw_semantic_data", {}).get(
                 "dual_track_qa", {}
@@ -1515,11 +1672,22 @@ class AgentService:
                 and len(under_restyled) == ZERO_COUNT
             )
 
-            v1_passed = bool(
-                t1_audit.get("perspective_and_corridor_aligned", False)
-            ) and bool(s_id_audit.get("road_scale_and_width_preserved", False))
+            road_scale_passed = (
+                True
+                if (
+                    is_reclaimed_to_water_or_landscape
+                    and bool(qa_eval.get("pass_scene_identity", False))
+                )
+                else bool(
+                    s_id_audit.get("road_scale_and_width_preserved", False)
+                )
+            )
+            v1_passed = (
+                bool(t1_audit.get("perspective_and_corridor_aligned", False))
+                and road_scale_passed
+            )
 
-            # 嚴格強制：天空開闊度 AND 三側屋頂高度包絡 AND 樓層上限 同時達標方判 V2=True
+            # 嚴格強制：天空開闊度 AND 三側屋頂高度包絡 AND 樓層上限 同時達標方判 V2=True；水岸填海模式同步強制屋頂包絡與樓層上限
             v2_passed = genuinely_rewritten and (
                 (
                     cv_sky_openness_pass
@@ -1527,7 +1695,17 @@ class AgentService:
                     and not last_stories_exceeded
                 )
                 if enforce_low_rise_truncation
-                else bool(t1_audit.get("envelope_and_sky_compliant", False))
+                else (
+                    (
+                        cv_rooftop_envelope_pass
+                        and not last_stories_exceeded
+                        and bool(
+                            t1_audit.get("envelope_and_sky_compliant", False)
+                        )
+                    )
+                    if is_waterfront_demolition
+                    else bool(t1_audit.get("envelope_and_sky_compliant", False))
+                )
             )
 
             v3_passed: Optional[bool]
@@ -1619,7 +1797,6 @@ class AgentService:
                 "metrics_gate_passed": metrics_gate_passed,
                 "metric_failures": metric_failures,
             }
-            last_phase1_metrics = phase1_metrics
             qa_eval["phase1_verification_metrics"] = phase1_metrics
 
             v3_log_str = (
@@ -1657,8 +1834,16 @@ class AgentService:
             )
 
             self.job_manager.save_metadata(
-                job_id, pass_num, "qa_result.json", qa_eval
+                job_id,
+                pass_num,
+                "qa_result.json",
+                _sanitize_report_payload(qa_eval),
             )
+            last_depth_surgery_audit = pass_depth_surgery_audit
+            last_mask_stats = pass_mask_stats
+            last_execution_audit = pass_execution_audit
+            last_cv_compliance = cv_compliance
+            last_phase1_metrics = phase1_metrics
             last_qa_eval = qa_eval
 
             if pass_verdict:
@@ -1682,12 +1867,9 @@ class AgentService:
                         + qa_eval.get("failed_topological_zones", [])
                     )
                 )
-                primary_defect_zone = select_single_priority_defect_zone(
-                    primary_defect_zone=qa_eval.get(
-                        "primary_defect_zone", "NONE"
-                    ),
-                    failed_topological_zones=failed_topological_zones,
-                    already_repaired_zones=already_repaired_zones,
+                primary_defect_zone = (
+                    str(qa_eval.get("primary_defect_zone") or "NONE").strip()
+                    or "NONE"
                 )
                 failed_region_ids = qa_eval.get("failed_region_ids", [])
                 remediation_directives = list(
@@ -1707,83 +1889,138 @@ class AgentService:
                 "rejected_best_candidate.png",
                 final_cropped_bytes,
             )
+            rejected_filename = (
+                os.path.basename(str(rejected_path))
+                if rejected_path
+                else "rejected_best_candidate.png"
+            )
+            all_passes_microgate_rejected = (
+                snapshot_manager.best_candidate_bytes is None
+                and len(microgate_rejected_passes) > ZERO_COUNT
+            )
+            report_execution_audit = (
+                last_microgate_rejected_snapshot.get("execution_audit", {})
+                if all_passes_microgate_rejected
+                else last_execution_audit
+            )
+            report_mask_stats = (
+                last_microgate_rejected_snapshot.get("mask_stats", {})
+                if all_passes_microgate_rejected
+                else last_mask_stats
+            )
+            report_depth_surgery_audit = (
+                last_microgate_rejected_snapshot.get("depth_surgery_audit", {})
+                if all_passes_microgate_rejected
+                else last_depth_surgery_audit
+            )
+            raw_failure_reason = (
+                last_microgate_reason
+                or "全輪次均遭 Micro-Gate 保護區洩漏或低重繪標準差攔截，無有效候選圖"
+                if all_passes_microgate_rejected
+                else last_qa_eval.get(
+                    "reason", "未能通過三圖對照視覺取證與史實照片驗收"
+                )
+            )
             rejection_report = {
                 "status": "QA_REJECTED_NEEDS_HUMAN_REVIEW",
                 "pipeline_version": PIPELINE_VERSION_TAG,
                 "job_id": job_id,
                 "plan_id": plan_id,
                 "evidence_ref_id": evidence_ref_id,
-                "best_candidate_pass": snapshot_manager.best_pass_num,
-                "best_qa_score": snapshot_manager.best_qa_score,
-                "best_story_error": snapshot_manager.best_story_error,
-                "best_composite_score": snapshot_manager.best_composite_score,
-                "rejected_candidate_saved_path": rejected_path,
-                "visual_reference_mode": last_execution_audit.get(
+                "microgate_rejected": all_passes_microgate_rejected,
+                "microgate_rejected_passes": microgate_rejected_passes,
+                "best_candidate_pass": (
+                    None
+                    if all_passes_microgate_rejected
+                    else snapshot_manager.best_pass_num
+                ),
+                "best_qa_score": (
+                    None
+                    if all_passes_microgate_rejected
+                    else snapshot_manager.best_qa_score
+                ),
+                "best_story_error": (
+                    None
+                    if all_passes_microgate_rejected
+                    else snapshot_manager.best_story_error
+                ),
+                "best_composite_score": (
+                    None
+                    if all_passes_microgate_rejected
+                    else snapshot_manager.best_composite_score
+                ),
+                "rejected_candidate_filename": rejected_filename,
+                "visual_reference_mode": report_execution_audit.get(
                     "visual_reference_mode", VISUAL_REFERENCE_MODE
                 ),
-                "strict_enforcement_active": last_execution_audit.get(
+                "strict_enforcement_active": report_execution_audit.get(
                     "strict_enforcement_active", STRICT_ENFORCEMENT_ACTIVE
                 ),
-                "historical_reference_applied": last_execution_audit.get(
+                "historical_reference_applied": report_execution_audit.get(
                     "historical_reference_applied", False
                 ),
-                "post_color_ref_applied": last_execution_audit.get(
+                "post_color_ref_applied": report_execution_audit.get(
                     "post_color_ref_applied", False
                 ),
-                "ipadapter_status": last_execution_audit.get(
+                "ipadapter_status": report_execution_audit.get(
                     "ipadapter_status", "UNKNOWN"
                 ),
-                "depth_preprocessor_used": last_execution_audit.get(
+                "depth_preprocessor_used": report_execution_audit.get(
                     "depth_preprocessor_used", depth_preprocessor_used
                 ),
-                "depth_ckpt_used": last_execution_audit.get(
+                "depth_ckpt_used": report_execution_audit.get(
                     "depth_ckpt_used", depth_ckpt_used
                 ),
-                "depth_control_requested": last_execution_audit.get(
+                "depth_control_requested": report_execution_audit.get(
                     "depth_control_requested", False
                 ),
-                "depth_control_applied": last_execution_audit.get(
+                "depth_control_applied": report_execution_audit.get(
                     "depth_control_applied", False
                 ),
-                "depth_control_status": last_execution_audit.get(
+                "depth_control_status": report_execution_audit.get(
                     "depth_control_status", "UNKNOWN"
                 ),
-                "depth_surgery_audit": last_depth_surgery_audit,
-                "seed_used": last_execution_audit.get(
+                "depth_surgery_audit": report_depth_surgery_audit,
+                "seed_used": report_execution_audit.get(
                     "seed_used", FIXED_DEBUG_SEED
                 ),
-                "compiled_positive_prompt": last_execution_audit.get(
+                "compiled_positive_prompt": report_execution_audit.get(
                     "compiled_positive_prompt", ""
                 ),
-                "compiled_prompt_word_count": last_execution_audit.get(
+                "compiled_prompt_word_count": report_execution_audit.get(
                     "compiled_prompt_word_count", ZERO_COUNT
                 ),
-                "compiled_prompt_token_estimate": last_execution_audit.get(
+                "compiled_prompt_token_estimate": report_execution_audit.get(
                     "compiled_prompt_token_estimate", ZERO_COUNT
                 ),
-                "within_clip_primary_chunk": last_execution_audit.get(
+                "within_clip_primary_chunk": report_execution_audit.get(
                     "within_clip_primary_chunk", True
                 ),
-                "slot_token_usage": last_execution_audit.get(
+                "slot_token_usage": report_execution_audit.get(
                     "slot_token_usage", {}
                 ),
-                "missing_entity_slots": last_execution_audit.get(
+                "missing_entity_slots": report_execution_audit.get(
                     "missing_entity_slots", []
                 ),
-                "prompt_truncation_detected": last_execution_audit.get(
+                "prompt_truncation_detected": report_execution_audit.get(
                     "prompt_truncation_detected", False
                 ),
-                "dropped_prompt_clauses": last_execution_audit.get(
+                "dropped_prompt_clauses": report_execution_audit.get(
                     "dropped_prompt_clauses", []
                 ),
                 "measured_hsv_saturation": last_qa_eval.get(
                     "measured_hsv_saturation"
                 ),
-                "mask_audit_stats": last_mask_stats,
+                "mask_audit_stats": report_mask_stats,
                 "cv_geometric_audit": last_cv_compliance,
                 "phase1_verification_metrics": last_phase1_metrics,
                 "is_photorealistic": last_qa_eval.get(
                     "is_photorealistic", False
+                ),
+                "is_full_color": last_qa_eval.get("is_full_color", False),
+                "daylight_ok": last_qa_eval.get("daylight_ok", False),
+                "requires_global_reconstruction": last_qa_eval.get(
+                    "requires_global_reconstruction", False
                 ),
                 "vehicles_realistic": last_qa_eval.get(
                     "vehicles_realistic", False
@@ -1798,11 +2035,10 @@ class AgentService:
                 "failed_topological_zones": last_qa_eval.get(
                     "failed_topological_zones", []
                 ),
-                "qa_failure_reason": last_qa_eval.get(
-                    "reason", "未能通過三圖對照視覺取證與史實照片驗收"
-                ),
+                "qa_failure_reason": raw_failure_reason,
                 "pass_history": snapshot_manager.pass_history,
             }
+            rejection_report = _sanitize_report_payload(rejection_report)
             self.job_manager.save_metadata(
                 job_id,
                 self.MAX_CORRECTION_PASSES,
@@ -1811,7 +2047,7 @@ class AgentService:
             )
             logger.error(
                 f"[{job_id}] ❌ [P0 嚴格狀態攔截] 經歷 {self.MAX_CORRECTION_PASSES} 輪後 QA 仍判定 REJECT！"
-                f"已儲存最佳候選圖至 {rejected_path}，拒絕回傳 200 OK，改拋出 {HTTP_STATUS_UNPROCESSABLE_ENTITY} 驗收失敗報告。"
+                f"已儲存最佳候選圖 ({rejected_filename})，拒絕回傳 200 OK，改拋出 {HTTP_STATUS_UNPROCESSABLE_ENTITY} 驗收失敗報告。"
             )
             raise HTTPException(
                 status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
