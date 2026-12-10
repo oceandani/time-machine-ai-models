@@ -194,6 +194,51 @@
       "title": "Apply Historical IPAdapter Conditioning"
     }
   },
+  "19": {
+    "inputs": {
+      "image": "depth_control_map.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Depth ControlNet Image"
+    }
+  },
+  "20": {
+    "inputs": {
+      "control_net_name": "control_v11f1p_sd15_depth.pth"
+    },
+    "class_type": "ControlNetLoader",
+    "_meta": {
+      "title": "Load Depth ControlNet Model"
+    }
+  },
+  "21": {
+    "inputs": {
+      "strength": 0.65,
+      "start_percent": 0.0,
+      "end_percent": 0.7,
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "control_net": [
+        "20",
+        0
+      ],
+      "image": [
+        "19",
+        0
+      ]
+    },
+    "class_type": "ControlNetApplyAdvanced",
+    "_meta": {
+      "title": "Apply Depth ControlNet"
+    }
+  },
   "12": {
     "inputs": {
       "seed": 42,
@@ -207,11 +252,11 @@
         0
       ],
       "positive": [
-        "9",
+        "21",
         0
       ],
       "negative": [
-        "9",
+        "21",
         1
       ],
       "latent_image": [
