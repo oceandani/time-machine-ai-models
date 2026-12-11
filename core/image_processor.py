@@ -79,14 +79,15 @@ HALF_DIVISOR = 2
 # 宏觀走廊與微觀雜訊分離濾波常數 (嚴守黑名單 #7：徹底拔除 medianBlur(15)/(7)，保留 2~4px 電車軌與磚牆細節)
 ERASE_VERTICAL_SMOOTH_KERNEL = 99
 ERASE_TRANSITION_FEATHER_KERNEL = 9
+BASE_DEMOLISH_PRECLEAR_FEATHER_KERNEL = 15
 STREET_MICRO_NOISE_MEDIAN_K = 3
 
 DEFAULT_NEUTRAL_PAD_RGB = (210, 215, 220)
 
 # 真實單目深度圖四算子最小外科手術常數 (標準逆深度慣例：0=無限遠天空, 255=最近前景)
 DEPTH_INFINITE_SKY_VAL = 0.0
-DEPTH_DEMOLISH_CORE_ERODE_KERNEL = 3
-DEPTH_SURGERY_SEAM_FEATHER_KERNEL = 5
+DEPTH_DEMOLISH_CORE_ERODE_KERNEL = 9
+DEPTH_SURGERY_SEAM_FEATHER_KERNEL = 11
 WATERFRONT_SHORE_SAMPLE_BAND_PX = 24
 WATERFRONT_FAR_DEPTH_PERCENTILE = 25.0
 WATERFRONT_NEAR_DEPTH_PERCENTILE = 85.0
@@ -130,6 +131,12 @@ DAYLIGHT_LUMA_RETENTION_FLOOR = 0.92
 DAYLIGHT_MIN_TARGET_LUMA = 105.0
 # 修復 P0-4：由 0.75 下調至 0.45，避免過度提亮沖淡膠片暗部對比導致畫面扁平塑膠化
 DAYLIGHT_LUMA_BLEND_WEIGHT = 0.45
+# 暗部保護中間調曲線增益常數 (確保 L=0 增量恆為 0，杜絕均勻加法墊高黑場致起霧)
+DAYLIGHT_SHADOW_PROTECT_KNEE = 56.0
+DAYLIGHT_SHADOW_PROTECT_GAMMA = 2.0
+DAYLIGHT_HIGHLIGHT_ROLLOFF_SPAN = 48.0
+DAYLIGHT_MIDTONE_WEIGHT_FLOOR = 0.25
+DAYLIGHT_MAX_MIDTONE_GAIN_SCALE = 1.65
 
 DEHAZE_BLACK_PERCENTILE = 2.0
 DEHAZE_WHITE_PERCENTILE = 98.5
@@ -151,15 +158,15 @@ CTRL_STRENGTH_DEMOLISH = 0.40
 CTRL_END_PCT_DEMOLISH = 0.48
 CTRL_STRENGTH_TRUNCATE = DEFAULT_CONTROLNET_STRENGTH
 CTRL_END_PCT_TRUNCATE = DEFAULT_CONTROLNET_END_PERCENT
-CTRL_STRENGTH_CANYON = 0.54
+CTRL_STRENGTH_CANYON = DEFAULT_CONTROLNET_STRENGTH
 CTRL_END_PCT_CANYON = DEFAULT_CONTROLNET_END_PERCENT
 CTRL_STRENGTH_TARGETED_REPAIR = 0.44
 CTRL_END_PCT_TARGETED_REPAIR = 0.50
 
 # 四類地貌真實單目深度控制權重 (全面啟用真實深度，杜絕時代廣場人群蒸發與銅鑼灣假方盒)
-DEPTH_STRENGTH_TRUNCATE = 0.64
-DEPTH_END_PCT_TRUNCATE = 0.70
-DEPTH_STRENGTH_CANYON = 0.52
+DEPTH_STRENGTH_TRUNCATE = 0.55
+DEPTH_END_PCT_TRUNCATE = 0.62
+DEPTH_STRENGTH_CANYON = 0.45
 DEPTH_END_PCT_CANYON = 0.55
 DEPTH_STRENGTH_WATERFRONT = 0.58
 DEPTH_END_PCT_WATERFRONT = 0.65
@@ -555,8 +562,6 @@ def stabilize_archival_color_grading(
     if target_bgr is None:
         return target_image_bytes
 
-    target_bgr = _restore_crisp_daylight_contrast(target_bgr)
-
     hsv = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2HSV)
     mean_sat = float(np.mean(hsv[:, :, SECOND_INDEX]))
 
@@ -632,20 +637,40 @@ def stabilize_archival_color_grading(
 
         if t_mean[FIRST_INDEX] < desired_l_floor:
             l_boost = desired_l_floor - t_mean[FIRST_INDEX]
-            boosted_l = target_lab[:, :, FIRST_INDEX] + (
-                l_boost * DAYLIGHT_LUMA_BLEND_WEIGHT
+            l_chan = target_lab[:, :, FIRST_INDEX]
+            shadow_protect = np.power(
+                np.clip(l_chan / DAYLIGHT_SHADOW_PROTECT_KNEE, 0.0, 1.0),
+                DAYLIGHT_SHADOW_PROTECT_GAMMA,
+            )
+            highlight_rolloff = np.clip(
+                (MAX_PIXEL_VAL - l_chan) / DAYLIGHT_HIGHLIGHT_ROLLOFF_SPAN,
+                0.0,
+                1.0,
+            )
+            midtone_weight = shadow_protect * highlight_rolloff
+            mean_weight = float(np.mean(midtone_weight))
+            effective_scale = min(
+                DAYLIGHT_MAX_MIDTONE_GAIN_SCALE,
+                1.0 / max(mean_weight, DAYLIGHT_MIDTONE_WEIGHT_FLOOR),
+            )
+            boosted_l = l_chan + (
+                l_boost
+                * DAYLIGHT_LUMA_BLEND_WEIGHT
+                * effective_scale
+                * midtone_weight
             )
             transferred_lab[:, :, FIRST_INDEX] = np.clip(
                 boosted_l, 0.0, MAX_PIXEL_VAL
             )
             logger.info(
-                f"☀️ [日間明度守恆] 偵測到候選圖明度偏暗 (L={t_mean[FIRST_INDEX]:.1f} 少於 {desired_l_floor:.1f})，已溫和補償還原日間光照。"
+                f"☀️ [日間明度守恆] 偵測到候選圖明度偏暗 (L={t_mean[FIRST_INDEX]:.1f} 少於 {desired_l_floor:.1f})，已透過暗部保護中間調曲線溫和補償還原日間光照。"
             )
 
     transferred_lab = np.clip(transferred_lab, 0.0, MAX_PIXEL_VAL).astype(
         np.uint8
     )
     out_bgr = cv2.cvtColor(transferred_lab, cv2.COLOR_LAB2BGR)
+    out_bgr = _restore_crisp_daylight_contrast(out_bgr)
     _, out_buf = cv2.imencode(".png", out_bgr)
     return out_buf.tobytes()
 
@@ -1102,6 +1127,51 @@ def _synthesize_frequency_modulated_control_map(
     return structural_map, vp_x, vp_y, ceiling_y
 
 
+def _preclear_demolish_regions_on_base_canvas(
+    base_bgr: np.ndarray,
+    orig_bgr: np.ndarray,
+    active_demolish_mask: np.ndarray,
+    protected_zero_noise_mask: np.ndarray,
+) -> np.ndarray:
+    """
+    對傳入 VAEEncodeForInpaint 之 base_input.png 的 DEMOLISH 區域執行安全預清零：
+    1. 比照結構控制圖以原圖水平行均值 + 垂直高斯平滑 (ERASE_VERTICAL_SMOOTH_KERNEL) 合成自然柔和天空漸層，
+       切斷高去噪下仍殘留之 6% 原圖現代高樓 Latent 殘影，且不使用硬色塊。
+    2. 嚴格安全紅線：羽化後強制將 protected_zero_noise_mask > 0 處的 alpha 歸零，確保 0 像素外溢至任何 KEEP 或重試鎖定區。
+    """
+    safe_demolish_mask = cv2.bitwise_and(
+        active_demolish_mask, cv2.bitwise_not(protected_zero_noise_mask)
+    )
+    if not np.any(safe_demolish_mask > 0):
+        return base_bgr
+
+    width = orig_bgr.shape[SECOND_INDEX]
+    row_mean_bgr = np.mean(orig_bgr, axis=SECOND_INDEX, keepdims=True).astype(
+        np.uint8
+    )
+    horizontally_uniform_bgr = np.repeat(row_mean_bgr, width, axis=SECOND_INDEX)
+    v_blur_k = _ensure_odd_kernel(ERASE_VERTICAL_SMOOTH_KERNEL)
+    erased_sky_bgr = cv2.GaussianBlur(
+        horizontally_uniform_bgr, (UNIT_STEP, v_blur_k), 0
+    )
+
+    feather_k = _ensure_odd_kernel(BASE_DEMOLISH_PRECLEAR_FEATHER_KERNEL)
+    soft_preclear_alpha = (
+        cv2.GaussianBlur(safe_demolish_mask, (feather_k, feather_k), 0).astype(
+            np.float32
+        )
+        / MAX_PIXEL_VAL
+    )
+    soft_preclear_alpha[protected_zero_noise_mask > 0] = 0.0
+
+    alpha_3ch = soft_preclear_alpha[..., np.newaxis]
+    precleared_bgr = (
+        alpha_3ch * erased_sky_bgr.astype(np.float32)
+        + (1.0 - alpha_3ch) * base_bgr.astype(np.float32)
+    )
+    return np.clip(precleared_bgr, 0.0, MAX_PIXEL_VAL).astype(np.uint8)
+
+
 # ==============================================================================
 # 5. Stage 2 核心引擎 A：四算子嚴格契約純二值遮罩 (0/255) + 真實深度手術雙張量
 # ==============================================================================
@@ -1231,6 +1301,13 @@ def build_unified_global_tensors(
     total_zero_noise_mask = cv2.bitwise_or(
         composite_lock_mask, candidate_verified_lock_mask
     )
+    if np.any(active_demolish_mask > 0):
+        prepared_base_bgr = _preclear_demolish_regions_on_base_canvas(
+            base_bgr=prepared_base_bgr,
+            orig_bgr=orig_bgr,
+            active_demolish_mask=active_demolish_mask,
+            protected_zero_noise_mask=total_zero_noise_mask,
+        )
 
     structural_map, _, _, ceiling_y = _synthesize_frequency_modulated_control_map(
         orig_bgr,
@@ -1671,6 +1748,19 @@ def build_targeted_repair_tensors(
         f"黑(鎖定0): {protected_ratio * PERCENTAGE_SCALE:.1f}% | RealDepth={rec_depth_strength:.2f} | "
         f"鎖定溯源: {lock_source_breakdown_pct}"
     )
+
+    if np.any(active_demolish_mask > 0):
+        targeted_zero_noise_mask = cv2.bitwise_or(
+            composite_lock_mask,
+            (binary_repair_mask == BINARY_MASK_ZERO_LOCK).astype(np.uint8)
+            * int(MAX_PIXEL_VAL),
+        )
+        canvas_bgr = _preclear_demolish_regions_on_base_canvas(
+            base_bgr=canvas_bgr,
+            orig_bgr=orig_bgr,
+            active_demolish_mask=active_demolish_mask,
+            protected_zero_noise_mask=targeted_zero_noise_mask,
+        )
 
     _, base_buf = cv2.imencode(".png", canvas_bgr)
     _, inpaint_buf = cv2.imencode(".png", binary_repair_mask)
