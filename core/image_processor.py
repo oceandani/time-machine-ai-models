@@ -222,6 +222,51 @@ CORRIDOR_LUMA_WEIGHT = 0.50
 CORRIDOR_GRADIENT_WEIGHT = 0.50
 CORR_MATRIX_DIM = 2
 
+# V4 候選方案 A (MS-ST-HOG-Luma) 與局部水岸／景觀遮罩豁免常數 (零內聯魔法數字)
+V4_STANDARD_WIDTH_PX = 512
+V4_MULTISCALES: Tuple[int, ...] = (15, 31, 51)
+V4_LUMA_BLUR_KERNEL = 15
+V4_SSIM_WINDOW_KERNEL = 31
+V4_SSIM_STABILIZER_C3 = 4.0
+V4_LUMA_GLOBAL_CORR_WEIGHT = 0.50
+V4_LUMA_LOCAL_SSIM_WEIGHT = 0.50
+
+V4_HOG_BLUR_KERNEL = 9
+V4_HOG_GRID_ROWS = 6
+V4_HOG_GRID_COLS = 10
+V4_HOG_ORIENTATION_BINS = 6
+V4_HOG_MIN_CELL_VALID_PX = 16
+V4_HOG_MIN_VALID_CELLS = 4
+
+V4_WEIGHT_LUMA = 0.15
+V4_WEIGHT_STRUCT_TENSOR = 0.25
+V4_WEIGHT_MULTISCALE_GRAD = 0.20
+V4_WEIGHT_HOG = 0.40
+
+V4_ACTIVE_ENERGY_RATIO_ST = 0.25
+V4_ACTIVE_ENERGY_RATIO_HOG = 0.05
+V4_MIN_VALID_PIXELS = 64
+V4_MIN_VALID_AREA_RATIO = 0.15
+V4_EPS = 1e-6
+V4_ENERGY_MEAN_EPS = 1e-5
+V4_DOUBLE_ANGLE_FACTOR = 2.0
+V4_HALF_CIRCLE_RAD = math.pi
+V4_UNIT_MIN = 0.0
+V4_UNIT_MAX = 1.0
+
+# 100% 對齊 services/vlm_service.py 枚舉字串 (嚴禁將 SKY_CANVAS 納入水岸／景觀豁免)
+V4_EXEMPT_OPERATORS = frozenset({"GEOMORPHIC_CHANGE", "DEMOLISH"})
+V4_EXEMPT_SUBSTRATES = frozenset(
+    {"SUBSTRATE_WATER_AND_DOCKYARD", "SUBSTRATE_NATURAL_TERRAIN"}
+)
+V4_EXEMPT_ZONES = frozenset({"WATER_AND_DOCKYARD"})
+V4_EXCLUDED_ZONES = frozenset({"SKY_CANVAS"})
+
+V4_EXEMPTION_REASON_NONE = "NONE"
+V4_EXEMPTION_REASON_PARTIAL = "PARTIAL_WATERFRONT_MASK_APPLIED"
+V4_EXEMPTION_REASON_AREA_INSUFFICIENT = "AREA_INSUFFICIENT_WATERFRONT_EXEMPTION"
+V4_EXEMPTION_REASON_NO_ORIGINAL = "NO_ORIGINAL_FALLBACK"
+
 MSE_PIXEL_TOLERANCE = 3
 MSE_LEAK_RATIO_TOLERANCE = 0.001
 
@@ -2323,6 +2368,348 @@ def _evaluate_three_side_rooftop_envelope(
     )
 
 
+def _build_v4_exemption_mask(
+    plan_data: Dict[str, Any],
+    width: int,
+    height: int,
+) -> Tuple[np.ndarray, List[str]]:
+    """
+    依 Stage 1 region_contracts 柵格化水岸填海／開闊自然景觀變更遮罩 (僅豁免實際變更區域，絕不連坐 SKY_CANVAS)：
+    條件：
+      1. topological_zone 不可屬於 V4_EXCLUDED_ZONES (例如 SKY_CANVAS)；
+      2. change_operator 屬於 V4_EXEMPT_OPERATORS (GEOMORPHIC_CHANGE / DEMOLISH)；
+      3. target_substrate 屬於 V4_EXEMPT_SUBSTRATES (SUBSTRATE_WATER_AND_DOCKYARD / SUBSTRATE_NATURAL_TERRAIN)
+         或 topological_zone 屬於 V4_EXEMPT_ZONES (WATER_AND_DOCKYARD)。
+    """
+    exempt_mask = np.zeros((height, width), dtype=np.uint8)
+    exempt_zones: List[str] = []
+    contracts = plan_data.get("region_contracts", [])
+    if not isinstance(contracts, list):
+        return exempt_mask, exempt_zones
+
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            continue
+        z_name = str(contract.get("topological_zone", "")).strip()
+        op = str(contract.get("change_operator", "")).strip()
+        substrate = str(contract.get("target_substrate", "")).strip()
+
+        if z_name in V4_EXCLUDED_ZONES:
+            continue
+        if op not in V4_EXEMPT_OPERATORS:
+            continue
+        if (
+            substrate not in V4_EXEMPT_SUBSTRATES
+            and z_name not in V4_EXEMPT_ZONES
+        ):
+            continue
+
+        poly = _contract_to_pixel_polygon(contract, width, height)
+        cv2.fillPoly(exempt_mask, [poly], int(MAX_PIXEL_VAL))
+        if z_name and z_name not in exempt_zones:
+            exempt_zones.append(z_name)
+
+    return exempt_mask, exempt_zones
+
+
+def _v4_masked_pearson_corr(
+    arr_a: np.ndarray,
+    arr_b: np.ndarray,
+    valid_mask: np.ndarray,
+) -> float:
+    """遮罩區域內之零均值正相關係數 (防除零／NaN／Inf，夾限於 [0, 1])。"""
+    va = arr_a[valid_mask].astype(np.float64)
+    vb = arr_b[valid_mask].astype(np.float64)
+    if va.size < V4_MIN_VALID_PIXELS:
+        return V4_UNIT_MIN
+    va_c = va - float(np.mean(va))
+    vb_c = vb - float(np.mean(vb))
+    denom = float(np.linalg.norm(va_c) * np.linalg.norm(vb_c))
+    if denom <= V4_EPS or not math.isfinite(denom):
+        return V4_UNIT_MIN
+    corr = float(np.dot(va_c, vb_c) / denom)
+    if not math.isfinite(corr):
+        return V4_UNIT_MIN
+    return float(np.clip(corr, V4_UNIT_MIN, V4_UNIT_MAX))
+
+
+def _v4_active_energy_coverage(
+    energy_orig: np.ndarray,
+    energy_gen: np.ndarray,
+    valid_mask: np.ndarray,
+    ratio_threshold: float,
+) -> float:
+    """計算生成圖對原圖高能量結構區域之覆蓋率 (攔截大面積純色塊或結構消融)。"""
+    vo = energy_orig[valid_mask].astype(np.float64)
+    vg = energy_gen[valid_mask].astype(np.float64)
+    if vo.size < V4_MIN_VALID_PIXELS:
+        return V4_UNIT_MIN
+    mean_orig = float(np.mean(vo))
+    if mean_orig <= V4_ENERGY_MEAN_EPS or not math.isfinite(mean_orig):
+        return V4_UNIT_MIN
+    thresh = ratio_threshold * mean_orig
+    active_orig = vo > thresh
+    n_active_orig = int(np.count_nonzero(active_orig))
+    if n_active_orig == FIRST_INDEX:
+        return V4_UNIT_MIN
+    active_gen = vg > thresh
+    cov = float(np.count_nonzero(active_orig & active_gen)) / float(
+        n_active_orig
+    )
+    if not math.isfinite(cov):
+        return V4_UNIT_MIN
+    return float(np.clip(cov, V4_UNIT_MIN, V4_UNIT_MAX))
+
+
+def _compute_v4_ms_st_hog_luma(
+    orig_gray: np.ndarray,
+    gen_gray: np.ndarray,
+    valid_mask_full: np.ndarray,
+) -> Tuple[float, Dict[str, float]]:
+    """
+    V4 候選方案 A (MS-ST-HOG-Luma) 抗反照率翻轉幾何度量：
+    1. 統一縮放至標準寬度 V4_STANDARD_WIDTH_PX (512px)，僅計算 valid_mask_full 內像素。
+    2. 融合四項正交指標：
+       - s_luma (0.15): 50% 低頻亮度相關 + 50% 局部 SSIM 結構項 (C3=4.0)；
+       - s_st   (0.25): 多尺度 (15/31/51) 雙角結構張量 Dice 餘弦 × sqrt(活性覆蓋率)；
+       - s_mg   (0.20): 多尺度 (15/31/51) 梯度幅值零均值相關；
+       - s_hog  (0.40): 純 NumPy 向量化 6×10 網格 6-bin 無向 HOG 零均值相關 × sqrt(活性網格覆蓋率)。
+    """
+    zero_components: Dict[str, float] = {
+        "s_luma": V4_UNIT_MIN,
+        "s_st": V4_UNIT_MIN,
+        "s_mg": V4_UNIT_MIN,
+        "s_hog": V4_UNIT_MIN,
+    }
+    height = orig_gray.shape[FIRST_INDEX]
+    corr_y_start = int(height * CORRIDOR_RETENTION_Y_MIN_RATIO)
+    o_sub = orig_gray[corr_y_start:height, :]
+    g_sub = gen_gray[corr_y_start:height, :]
+    m_sub = valid_mask_full[corr_y_start:height, :]
+
+    sub_h, sub_w = o_sub.shape[:COORD_PAIR_LEN]
+    if sub_h < UNIT_STEP or sub_w < UNIT_STEP:
+        return V4_UNIT_MIN, zero_components
+
+    scale = float(V4_STANDARD_WIDTH_PX) / float(sub_w)
+    new_w = V4_STANDARD_WIDTH_PX
+    new_h = max(UNIT_STEP, int(round(float(sub_h) * scale)))
+
+    o = cv2.resize(o_sub, (new_w, new_h), interpolation=cv2.INTER_AREA).astype(
+        np.float32
+    )
+    g = cv2.resize(g_sub, (new_w, new_h), interpolation=cv2.INTER_AREA).astype(
+        np.float32
+    )
+    m_u8 = cv2.resize(
+        m_sub.astype(np.uint8), (new_w, new_h), interpolation=cv2.INTER_NEAREST
+    )
+    m = m_u8 > FIRST_INDEX
+
+    if int(np.count_nonzero(m)) < V4_MIN_VALID_PIXELS:
+        return V4_UNIT_MIN, zero_components
+
+    sobel_k = _ensure_odd_kernel(SOBEL_KERNEL_SIZE)
+
+    # 1. s_luma: 低頻全域亮度相關 + 局部 SSIM 結構項
+    luma_k = _ensure_odd_kernel(V4_LUMA_BLUR_KERNEL)
+    o_blur = cv2.GaussianBlur(o, (luma_k, luma_k), FIRST_INDEX)
+    g_blur = cv2.GaussianBlur(g, (luma_k, luma_k), FIRST_INDEX)
+    luma_global = _v4_masked_pearson_corr(o_blur, g_blur, m)
+
+    ssim_k = _ensure_odd_kernel(V4_SSIM_WINDOW_KERNEL)
+    mu_o = cv2.GaussianBlur(o, (ssim_k, ssim_k), FIRST_INDEX)
+    mu_g = cv2.GaussianBlur(g, (ssim_k, ssim_k), FIRST_INDEX)
+    so2 = np.maximum(
+        V4_UNIT_MIN,
+        cv2.GaussianBlur(o * o, (ssim_k, ssim_k), FIRST_INDEX) - (mu_o * mu_o),
+    )
+    sg2 = np.maximum(
+        V4_UNIT_MIN,
+        cv2.GaussianBlur(g * g, (ssim_k, ssim_k), FIRST_INDEX) - (mu_g * mu_g),
+    )
+    cov_og = cv2.GaussianBlur(o * g, (ssim_k, ssim_k), FIRST_INDEX) - (
+        mu_o * mu_g
+    )
+    ssim_struct_map = cov_og / (np.sqrt(so2 * sg2) + V4_SSIM_STABILIZER_C3)
+    ssim_vals = np.clip(ssim_struct_map[m], V4_UNIT_MIN, V4_UNIT_MAX)
+    luma_local_ssim = (
+        float(np.mean(ssim_vals))
+        if ssim_vals.size > FIRST_INDEX
+        else V4_UNIT_MIN
+    )
+    if not math.isfinite(luma_local_ssim):
+        luma_local_ssim = V4_UNIT_MIN
+    s_luma = (V4_LUMA_GLOBAL_CORR_WEIGHT * luma_global) + (
+        V4_LUMA_LOCAL_SSIM_WEIGHT * luma_local_ssim
+    )
+
+    # 2 & 3. s_st (多尺度雙角結構張量) + s_mg (多尺度梯度幅值相關)
+    st_scores: List[float] = []
+    mg_scores: List[float] = []
+    for k_raw in V4_MULTISCALES:
+        k = _ensure_odd_kernel(k_raw)
+        ok = cv2.GaussianBlur(o, (k, k), FIRST_INDEX)
+        gk = cv2.GaussianBlur(g, (k, k), FIRST_INDEX)
+        ogx = cv2.Sobel(ok, cv2.CV_32F, UNIT_STEP, FIRST_INDEX, ksize=sobel_k)
+        ogy = cv2.Sobel(ok, cv2.CV_32F, FIRST_INDEX, UNIT_STEP, ksize=sobel_k)
+        ggx = cv2.Sobel(gk, cv2.CV_32F, UNIT_STEP, FIRST_INDEX, ksize=sobel_k)
+        ggy = cv2.Sobel(gk, cv2.CV_32F, FIRST_INDEX, UNIT_STEP, ksize=sobel_k)
+
+        o_c2 = cv2.GaussianBlur((ogx * ogx) - (ogy * ogy), (k, k), FIRST_INDEX)
+        o_s2 = cv2.GaussianBlur(
+            V4_DOUBLE_ANGLE_FACTOR * ogx * ogy, (k, k), FIRST_INDEX
+        )
+        g_c2 = cv2.GaussianBlur((ggx * ggx) - (ggy * ggy), (k, k), FIRST_INDEX)
+        g_s2 = cv2.GaussianBlur(
+            V4_DOUBLE_ANGLE_FACTOR * ggx * ggy, (k, k), FIRST_INDEX
+        )
+
+        vc_o = o_c2[m].astype(np.float64)
+        vs_o = o_s2[m].astype(np.float64)
+        vc_g = g_c2[m].astype(np.float64)
+        vs_g = g_s2[m].astype(np.float64)
+        dot = float(np.sum((vc_o * vc_g) + (vs_o * vs_g)))
+        norm_o2 = float(np.sum((vc_o * vc_o) + (vs_o * vs_o)))
+        norm_g2 = float(np.sum((vc_g * vc_g) + (vs_g * vs_g)))
+        st_denom = norm_o2 + norm_g2
+        if st_denom > V4_EPS and math.isfinite(st_denom):
+            st_dice = float(
+                np.clip(
+                    (V4_DOUBLE_ANGLE_FACTOR * dot) / st_denom,
+                    V4_UNIT_MIN,
+                    V4_UNIT_MAX,
+                )
+            )
+        else:
+            st_dice = V4_UNIT_MIN
+
+        eo = np.hypot(o_c2, o_s2)
+        eg = np.hypot(g_c2, g_s2)
+        st_cov = _v4_active_energy_coverage(
+            eo, eg, m, V4_ACTIVE_ENERGY_RATIO_ST
+        )
+        st_scores.append(st_dice * math.sqrt(st_cov))
+
+        om = cv2.GaussianBlur(np.hypot(ogx, ogy), (k, k), FIRST_INDEX)
+        gm = cv2.GaussianBlur(np.hypot(ggx, ggy), (k, k), FIRST_INDEX)
+        mg_scores.append(_v4_masked_pearson_corr(om, gm, m))
+
+    s_st = float(np.mean(st_scores)) if st_scores else V4_UNIT_MIN
+    s_mg = float(np.mean(mg_scores)) if mg_scores else V4_UNIT_MIN
+
+    # 4. s_hog: 純 NumPy 向量化 6×10 網格 6-bin 無向 HOG
+    hog_k = _ensure_odd_kernel(V4_HOG_BLUR_KERNEL)
+    oh = cv2.GaussianBlur(o, (hog_k, hog_k), FIRST_INDEX)
+    gh = cv2.GaussianBlur(g, (hog_k, hog_k), FIRST_INDEX)
+    h_ogx = cv2.Sobel(oh, cv2.CV_32F, UNIT_STEP, FIRST_INDEX, ksize=sobel_k)
+    h_ogy = cv2.Sobel(oh, cv2.CV_32F, FIRST_INDEX, UNIT_STEP, ksize=sobel_k)
+    h_ggx = cv2.Sobel(gh, cv2.CV_32F, UNIT_STEP, FIRST_INDEX, ksize=sobel_k)
+    h_ggy = cv2.Sobel(gh, cv2.CV_32F, FIRST_INDEX, UNIT_STEP, ksize=sobel_k)
+
+    omag = np.hypot(h_ogx, h_ogy).astype(np.float64)
+    gmag = np.hypot(h_ggx, h_ggy).astype(np.float64)
+    oang = np.mod(np.arctan2(h_ogy, h_ogx), V4_HALF_CIRCLE_RAD)
+    gang = np.mod(np.arctan2(h_ggy, h_ggx), V4_HALF_CIRCLE_RAD)
+    obin = np.clip(
+        (oang / V4_HALF_CIRCLE_RAD * V4_HOG_ORIENTATION_BINS).astype(np.int32),
+        FIRST_INDEX,
+        V4_HOG_ORIENTATION_BINS - UNIT_STEP,
+    )
+    gbin = np.clip(
+        (gang / V4_HALF_CIRCLE_RAD * V4_HOG_ORIENTATION_BINS).astype(np.int32),
+        FIRST_INDEX,
+        V4_HOG_ORIENTATION_BINS - UNIT_STEP,
+    )
+
+    row_idx = np.clip(
+        (np.arange(new_h, dtype=np.int32) * V4_HOG_GRID_ROWS) // new_h,
+        FIRST_INDEX,
+        V4_HOG_GRID_ROWS - UNIT_STEP,
+    )
+    col_idx = np.clip(
+        (np.arange(new_w, dtype=np.int32) * V4_HOG_GRID_COLS) // new_w,
+        FIRST_INDEX,
+        V4_HOG_GRID_COLS - UNIT_STEP,
+    )
+    cell_id_map = (row_idx[:, np.newaxis] * V4_HOG_GRID_COLS) + col_idx[
+        np.newaxis, :
+    ]
+    total_cells = V4_HOG_GRID_ROWS * V4_HOG_GRID_COLS
+    valid_cell_ids = cell_id_map[m]
+    cell_valid_counts = np.bincount(valid_cell_ids, minlength=total_cells)
+    valid_cells = cell_valid_counts >= V4_HOG_MIN_CELL_VALID_PX
+
+    s_hog = V4_UNIT_MIN
+    if int(np.count_nonzero(valid_cells)) >= V4_HOG_MIN_VALID_CELLS:
+        total_hist_bins = total_cells * V4_HOG_ORIENTATION_BINS
+        o_flat_idx = (valid_cell_ids * V4_HOG_ORIENTATION_BINS) + obin[m]
+        g_flat_idx = (valid_cell_ids * V4_HOG_ORIENTATION_BINS) + gbin[m]
+        o_hist = np.bincount(
+            o_flat_idx, weights=omag[m], minlength=total_hist_bins
+        ).reshape(total_cells, V4_HOG_ORIENTATION_BINS)
+        g_hist = np.bincount(
+            g_flat_idx, weights=gmag[m], minlength=total_hist_bins
+        ).reshape(total_cells, V4_HOG_ORIENTATION_BINS)
+
+        o_hist_v = o_hist[valid_cells]
+        g_hist_v = g_hist[valid_cells]
+        o_cell_energy = np.sum(o_hist_v, axis=SECOND_INDEX)
+        g_cell_energy = np.sum(g_hist_v, axis=SECOND_INDEX)
+        mean_o_cell_e = float(np.mean(o_cell_energy))
+        if mean_o_cell_e > V4_ENERGY_MEAN_EPS and math.isfinite(mean_o_cell_e):
+            hog_thresh = V4_ACTIVE_ENERGY_RATIO_HOG * mean_o_cell_e
+            active_o_cells = o_cell_energy > hog_thresh
+            n_active_o_cells = int(np.count_nonzero(active_o_cells))
+            if n_active_o_cells > FIRST_INDEX:
+                active_g_cells = g_cell_energy > hog_thresh
+                cell_cov = float(
+                    np.count_nonzero(active_o_cells & active_g_cells)
+                ) / float(n_active_o_cells)
+                o_h = o_hist_v / (
+                    np.linalg.norm(o_hist_v, axis=SECOND_INDEX, keepdims=True)
+                    + V4_EPS
+                )
+                g_h = g_hist_v / (
+                    np.linalg.norm(g_hist_v, axis=SECOND_INDEX, keepdims=True)
+                    + V4_EPS
+                )
+                o_hc = o_h - np.mean(o_h, axis=FIRST_INDEX, keepdims=True)
+                g_hc = g_h - np.mean(g_h, axis=FIRST_INDEX, keepdims=True)
+                hog_denom = float(np.linalg.norm(o_hc) * np.linalg.norm(g_hc))
+                if hog_denom > V4_EPS and math.isfinite(hog_denom):
+                    hog_corr = float(
+                        np.clip(
+                            float(np.sum(o_hc * g_hc)) / hog_denom,
+                            V4_UNIT_MIN,
+                            V4_UNIT_MAX,
+                        )
+                    )
+                else:
+                    hog_corr = V4_UNIT_MIN
+                s_hog = hog_corr * math.sqrt(
+                    float(np.clip(cell_cov, V4_UNIT_MIN, V4_UNIT_MAX))
+                )
+
+    total_score = (
+        (V4_WEIGHT_LUMA * s_luma)
+        + (V4_WEIGHT_STRUCT_TENSOR * s_st)
+        + (V4_WEIGHT_MULTISCALE_GRAD * s_mg)
+        + (V4_WEIGHT_HOG * s_hog)
+    )
+    if not math.isfinite(total_score):
+        total_score = V4_UNIT_MIN
+    total_score = float(np.clip(total_score, V4_UNIT_MIN, V4_UNIT_MAX))
+
+    components: Dict[str, float] = {
+        "s_luma": round(s_luma, ROUND_DIGITS_FOUR),
+        "s_st": round(s_st, ROUND_DIGITS_FOUR),
+        "s_mg": round(s_mg, ROUND_DIGITS_FOUR),
+        "s_hog": round(s_hog, ROUND_DIGITS_FOUR),
+    }
+    return round(total_score, ROUND_DIGITS_FOUR), components
+
+
 def evaluate_geometric_compliance(
     generated_bytes: bytes,
     plan_data: Dict[str, Any],
@@ -2334,6 +2721,7 @@ def evaluate_geometric_compliance(
     2. cv_rooftop_envelope_pass：在低層削頂模式下逐側檢查 LEFT / CENTRAL / RIGHT 屋頂高度與天空入侵率，
        違規僅標記實際超標之立面分區，絕不連坐 SKY_CANVAS。
     3. 逐個檢查所有非 KEEP 且非 SKY_CANVAS 實體分區相對於現代原圖之真實像素變化。
+    4. V4 走廊結構保留度採用候選方案 A (MS-ST-HOG-Luma) 並搭配局部水岸／景觀遮罩豁免機制。
     """
     gen_bgr = cv2.imdecode(
         np.frombuffer(generated_bytes, np.uint8), cv2.IMREAD_COLOR
@@ -2356,6 +2744,12 @@ def evaluate_geometric_compliance(
             "zone_rewrite_diffs": {},
             "upper_edge_density": 0.0,
             "corridor_structure_retention": DEFAULT_FALLBACK_CORRIDOR_RETENTION,
+            "v4_exempted_area_pct": 0.0,
+            "v4_eval_area_pct": 0.0,
+            "v4_exempted_zones": [],
+            "v4_exemption_reason": V4_EXEMPTION_REASON_NO_ORIGINAL,
+            "v4_area_insufficient_exempted": False,
+            "v4_components": {},
             "failed_topological_zones": [],
         }
 
@@ -2449,7 +2843,15 @@ def evaluate_geometric_compliance(
         failed_zones.append("STREET_CORRIDOR")
 
     unrewritten_central_void_detected = False
-    corridor_structure_retention = DEFAULT_FALLBACK_CORRIDOR_RETENTION
+    corridor_structure_retention: Optional[float] = (
+        DEFAULT_FALLBACK_CORRIDOR_RETENTION
+    )
+    v4_exempted_area_pct = 0.0
+    v4_eval_area_pct = 0.0
+    v4_exempted_zones: List[str] = []
+    v4_exemption_reason = V4_EXEMPTION_REASON_NO_ORIGINAL
+    v4_area_insufficient_exempted = False
+    v4_components: Dict[str, float] = {}
 
     if original_bytes is not None:
         orig_bgr = cv2.imdecode(
@@ -2486,51 +2888,53 @@ def evaluate_geometric_compliance(
 
             corr_y_start = int(height * CORRIDOR_RETENTION_Y_MIN_RATIO)
             orig_gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY)
-            blur_k = _ensure_odd_kernel(CORRIDOR_BLUR_KERNEL)
-            lower_orig = cv2.GaussianBlur(
-                orig_gray[corr_y_start:height, :], (blur_k, blur_k), 0
+            exempt_mask_full, v4_exempted_zones = _build_v4_exemption_mask(
+                plan_data=plan_data, width=width, height=height
             )
-            lower_gen = cv2.GaussianBlur(
-                gray[corr_y_start:height, :], (blur_k, blur_k), 0
+            lower_roi_mask = np.zeros((height, width), dtype=bool)
+            lower_roi_mask[corr_y_start:height, :] = True
+            lower_roi_px = int(np.count_nonzero(lower_roi_mask))
+
+            valid_v4_mask = lower_roi_mask & (exempt_mask_full == FIRST_INDEX)
+            valid_v4_px = int(np.count_nonzero(valid_v4_mask))
+            exempt_in_roi_px = max(FIRST_INDEX, lower_roi_px - valid_v4_px)
+
+            valid_area_ratio = (
+                float(valid_v4_px) / float(lower_roi_px)
+                if lower_roi_px > FIRST_INDEX
+                else V4_UNIT_MIN
+            )
+            exempt_area_ratio = (
+                float(exempt_in_roi_px) / float(lower_roi_px)
+                if lower_roi_px > FIRST_INDEX
+                else V4_UNIT_MIN
+            )
+            v4_eval_area_pct = round(
+                valid_area_ratio * PERCENTAGE_SCALE, ROUND_DIGITS_TWO
+            )
+            v4_exempted_area_pct = round(
+                exempt_area_ratio * PERCENTAGE_SCALE, ROUND_DIGITS_TWO
             )
 
-            luma_corr = 0.0
-            corr_matrix = np.corrcoef(
-                lower_orig.flatten(), lower_gen.flatten()
-            )
-            if corr_matrix.shape == (
-                CORR_MATRIX_DIM,
-                CORR_MATRIX_DIM,
-            ) and not np.isnan(corr_matrix[FIRST_INDEX, SECOND_INDEX]):
-                luma_corr = max(
-                    0.0, float(corr_matrix[FIRST_INDEX, SECOND_INDEX])
+            if valid_area_ratio < V4_MIN_VALID_AREA_RATIO:
+                v4_area_insufficient_exempted = True
+                v4_exemption_reason = V4_EXEMPTION_REASON_AREA_INSUFFICIENT
+                corridor_structure_retention = None
+                v4_components = {}
+            else:
+                v4_area_insufficient_exempted = False
+                v4_exemption_reason = (
+                    V4_EXEMPTION_REASON_PARTIAL
+                    if exempt_in_roi_px > FIRST_INDEX
+                    else V4_EXEMPTION_REASON_NONE
                 )
-
-            orig_gx = cv2.Sobel(
-                lower_orig, cv2.CV_32F, UNIT_STEP, 0, ksize=SOBEL_KERNEL_SIZE
-            )
-            orig_gy = cv2.Sobel(
-                lower_orig, cv2.CV_32F, 0, UNIT_STEP, ksize=SOBEL_KERNEL_SIZE
-            )
-            gen_gx = cv2.Sobel(
-                lower_gen, cv2.CV_32F, UNIT_STEP, 0, ksize=SOBEL_KERNEL_SIZE
-            )
-            gen_gy = cv2.Sobel(
-                lower_gen, cv2.CV_32F, 0, UNIT_STEP, ksize=SOBEL_KERNEL_SIZE
-            )
-
-            orig_mag = np.hypot(orig_gx, orig_gy).flatten()
-            gen_mag = np.hypot(gen_gx, gen_gy).flatten()
-            denom = float(np.linalg.norm(orig_mag) * np.linalg.norm(gen_mag))
-            grad_sim = (
-                float(np.dot(orig_mag, gen_mag)) / denom if denom > 0.0 else 0.0
-            )
-
-            corridor_structure_retention = round(
-                (CORRIDOR_LUMA_WEIGHT * luma_corr)
-                + (CORRIDOR_GRADIENT_WEIGHT * grad_sim),
-                ROUND_DIGITS_FOUR,
-            )
+                corridor_structure_retention, v4_components = (
+                    _compute_v4_ms_st_hog_luma(
+                        orig_gray=orig_gray,
+                        gen_gray=gray,
+                        valid_mask_full=valid_v4_mask,
+                    )
+                )
 
     cv_overall_compliant = (
         cv_sky_openness_pass
@@ -2558,6 +2962,12 @@ def evaluate_geometric_compliance(
         "zone_rewrite_diffs": zone_rewrite_diffs,
         "upper_edge_density": round(overall_edge_density, ROUND_DIGITS_FOUR),
         "corridor_structure_retention": corridor_structure_retention,
+        "v4_exempted_area_pct": v4_exempted_area_pct,
+        "v4_eval_area_pct": v4_eval_area_pct,
+        "v4_exempted_zones": v4_exempted_zones,
+        "v4_exemption_reason": v4_exemption_reason,
+        "v4_area_insufficient_exempted": v4_area_insufficient_exempted,
+        "v4_components": v4_components,
         "failed_topological_zones": failed_zones,
     }
 

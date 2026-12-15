@@ -1554,6 +1554,12 @@ class AgentService:
                 cv_compliance.get("upper_sky_pixel_ratio"), ZERO_TOLERANCE_FLOAT
             )
             clarity_score = compute_candidate_clarity_score(composited_bytes)
+            raw_v4_stage4 = cv_compliance.get("corridor_structure_retention")
+            v4_stage4_str = (
+                f"{float(raw_v4_stage4):.2f}"
+                if raw_v4_stage4 is not None
+                else "N/A(面積不足豁免)"
+            )
             logger.info(
                 f"📐 [Stage 4 CV 分離式物理審計] "
                 f"天空開闊度(不代表樓高合格): {cv_sky_openness_pass} "
@@ -1564,7 +1570,9 @@ class AgentService:
                 f"(違規側={cv_envelope_breached_zones}, 分側實測高度={cv_measured_heights}) | "
                 f"逐區重繪幅度: {cv_compliance.get('zone_rewrite_diffs', {})} | "
                 f"未重繪殘留分區: {cv_compliance.get('under_restyled_zones', [])} | "
-                f"走廊結構保留度: {cv_compliance['corridor_structure_retention']:.2f} | "
+                f"走廊結構保留度: {v4_stage4_str} "
+                f"(有效面積={cv_compliance.get('v4_eval_area_pct', ZERO_TOLERANCE_FLOAT)}%, "
+                f"豁免={cv_compliance.get('v4_exemption_reason', 'NONE')}) | "
                 f"非天空區清晰度: {clarity_score:.1f}/100"
             )
 
@@ -1717,13 +1725,36 @@ class AgentService:
             else:
                 v3_passed = None
 
-            v4_score = float(cv_compliance["corridor_structure_retention"])
-            v4_passed = (
-                MIN_CORRIDOR_RETENTION_FLOOR
-                <= v4_score
-                <= MAX_IDENTITY_COPY_RETENTION_CEILING
-                and genuinely_rewritten
+            raw_v4_score = cv_compliance.get("corridor_structure_retention")
+            v4_score: Optional[float] = (
+                float(raw_v4_score) if raw_v4_score is not None else None
             )
+            v4_exempted_area_pct = _safe_float(
+                cv_compliance.get("v4_exempted_area_pct"), ZERO_TOLERANCE_FLOAT
+            )
+            v4_eval_area_pct = _safe_float(
+                cv_compliance.get("v4_eval_area_pct"), ZERO_TOLERANCE_FLOAT
+            )
+            v4_exempted_zones = list(cv_compliance.get("v4_exempted_zones", []))
+            v4_exemption_reason = str(
+                cv_compliance.get("v4_exemption_reason", "NONE")
+            )
+            v4_area_insufficient_exempted = bool(
+                cv_compliance.get("v4_area_insufficient_exempted", False)
+            )
+            v4_components = dict(cv_compliance.get("v4_components", {}))
+
+            if v4_area_insufficient_exempted:
+                v4_passed = genuinely_rewritten
+            elif v4_score is None:
+                v4_passed = False
+            else:
+                v4_passed = (
+                    MIN_CORRIDOR_RETENTION_FLOOR
+                    <= v4_score
+                    <= MAX_IDENTITY_COPY_RETENTION_CEILING
+                    and genuinely_rewritten
+                )
 
             v5_visual_entities_ok = (
                 bool(t2_audit.get("architectural_typology_verified", False))
@@ -1749,9 +1780,14 @@ class AgentService:
             if v3_passed is False:
                 metric_failures.append("V3_LOCK_ZONE_PROTECTION")
             if not v4_passed:
-                metric_failures.append(
-                    f"V4_CORRIDOR_RETENTION({v4_score:.2f}不在{MIN_CORRIDOR_RETENTION_FLOOR}~{MAX_IDENTITY_COPY_RETENTION_CEILING})"
-                )
+                if v4_score is None:
+                    metric_failures.append(
+                        f"V4_CORRIDOR_RETENTION(面積不足豁免但未達真實重繪, reason={v4_exemption_reason})"
+                    )
+                else:
+                    metric_failures.append(
+                        f"V4_CORRIDOR_RETENTION({v4_score:.2f}不在{MIN_CORRIDOR_RETENTION_FLOOR}~{MAX_IDENTITY_COPY_RETENTION_CEILING})"
+                    )
             if not v5_visual_entities_ok:
                 metric_failures.append("V5_VISUAL_ENTITIES")
             if strict_v5_required and not v5_passed:
@@ -1790,6 +1826,12 @@ class AgentService:
                 ),
                 "v4_corridor_structure_retention": v4_score,
                 "v4_corridor_retained_not_copied": v4_passed,
+                "v4_exempted_area_pct": v4_exempted_area_pct,
+                "v4_eval_area_pct": v4_eval_area_pct,
+                "v4_exempted_zones": v4_exempted_zones,
+                "v4_exemption_reason": v4_exemption_reason,
+                "v4_area_insufficient_exempted": v4_area_insufficient_exempted,
+                "v4_components": v4_components,
                 "v5_visual_entities_verified": v5_visual_entities_ok,
                 "v5_historical_reference_applied": historical_reference_applied,
                 "v5_evidence_and_entities_verified": v5_passed,
@@ -1804,11 +1846,17 @@ class AgentService:
                 if v3_passed is None
                 else f"{v3_passed} (黑鎖定={protected_ratio * PERCENTAGE_SCALE:.1f}%, 保護MSE={post_protected_mse:.2f})"
             )
+            v4_log_score_str = (
+                f"{v4_score:.2f}"
+                if v4_score is not None
+                else "N/A(面積不足豁免)"
+            )
             logger.info(
                 f"📋 [Phase 1 五大真實結果指標] V1走廊地標配準={v1_passed} | "
                 f"V2四算子真實重繪={v2_passed} (MSE={rewrite_mse:.1f}, 天空開闊={cv_sky_openness_pass}, 屋頂包絡={cv_rooftop_envelope_pass}) | "
                 f"V3分區受控={v3_log_str} | "
-                f"V4結構保留且非照抄={v4_passed} ({v4_score:.2f}, 區間={MIN_CORRIDOR_RETENTION_FLOOR}~{MAX_IDENTITY_COPY_RETENTION_CEILING}) | "
+                f"V4結構保留且非照抄={v4_passed} ({v4_log_score_str}, 區間={MIN_CORRIDOR_RETENTION_FLOOR}~{MAX_IDENTITY_COPY_RETENTION_CEILING}, "
+                f"有效面積={v4_eval_area_pct}%, 豁免={v4_exemption_reason}) | "
                 f"V5史實視覺驗證={v5_passed} (Entities={v5_visual_entities_ok}, RefApplied={historical_reference_applied}, {ipadapter_status})"
             )
 
