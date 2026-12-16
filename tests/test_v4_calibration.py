@@ -32,6 +32,7 @@ from core.image_processor import (
     V4_EXEMPTION_REASON_NONE,
     V4_EXEMPTION_REASON_PARTIAL,
     V4_MIN_VALID_AREA_RATIO,
+    _build_v4_exemption_mask,
     _compute_v4_ms_st_hog_luma,
     evaluate_geometric_compliance,
 )
@@ -549,6 +550,1003 @@ class TestV4CalibrationAndWaterfrontExemption(unittest.TestCase):
         )
         self.assertEqual(score_0pct, 0.0)
         self.assertTrue(all(v == 0.0 for v in comps_0pct.values()))
+
+    # ------------------------------------------------------------------
+    # 6. 缺口 A 補測組 1：豁免多邊形異常與重疊安全測試
+    # ------------------------------------------------------------------
+    def test_malformed_and_overlapping_exemption_polygons(self) -> None:
+        h, w = self.cwb_orig.shape[:2]
+        y_min = CORRIDOR_RETENTION_Y_MIN_RATIO
+
+        malformed_cases: List[tuple[str, List[Any]]] = [
+            (
+                "empty_vertices",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [],
+                    }
+                ],
+            ),
+            (
+                "one_vertex",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [[0.1, 0.6]],
+                    }
+                ],
+            ),
+            (
+                "two_vertices",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [[0.1, 0.6], [0.4, 0.9]],
+                    }
+                ],
+            ),
+            (
+                "out_of_bounds_coords",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [
+                            [-0.2, y_min],
+                            [1.5, y_min],
+                            [1.5, 1.5],
+                            [-0.2, 1.5],
+                        ],
+                    }
+                ],
+            ),
+            (
+                "non_numeric_coords",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [
+                            ["bad_x", 0.6],
+                            [0.4, None],
+                            [0.4, 0.95],
+                            [0.1, 0.95],
+                        ],
+                    }
+                ],
+            ),
+            (
+                "missing_fields_and_non_dict",
+                [
+                    {},
+                    "not_a_dict",
+                    None,
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                    },
+                ],
+            ),
+            (
+                "degenerate_bbox_x_inverted",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "x_min_ratio": 0.80,
+                        "y_min_ratio": 0.55,
+                        "x_max_ratio": 0.20,
+                        "y_max_ratio": 0.95,
+                    }
+                ],
+            ),
+            (
+                "degenerate_bbox_x_equal",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "x_min_ratio": 0.50,
+                        "y_min_ratio": 0.55,
+                        "x_max_ratio": 0.50,
+                        "y_max_ratio": 0.95,
+                    }
+                ],
+            ),
+            (
+                "degenerate_bbox_y_ge",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "x_min_ratio": 0.10,
+                        "y_min_ratio": 0.80,
+                        "x_max_ratio": 0.60,
+                        "y_max_ratio": 0.80,
+                    }
+                ],
+            ),
+            (
+                "out_of_canvas_bbox",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "x_min_ratio": 1.20,
+                        "y_min_ratio": 0.55,
+                        "x_max_ratio": 1.50,
+                        "y_max_ratio": 0.95,
+                    }
+                ],
+            ),
+            (
+                "partial_3key_bbox",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "x_min_ratio": 0.10,
+                        "y_min_ratio": 0.55,
+                        "x_max_ratio": 0.60,
+                    }
+                ],
+            ),
+            (
+                "bool_coords",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [
+                            [True, 0.60],
+                            [False, 0.60],
+                            [0.50, 0.95],
+                            [0.10, 0.95],
+                        ],
+                    }
+                ],
+            ),
+            (
+                "nan_and_inf_coords",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [
+                            [float("nan"), 0.60],
+                            [0.50, float("inf")],
+                            [0.50, float("-inf")],
+                            [0.10, 0.95],
+                        ],
+                    }
+                ],
+            ),
+            (
+                "bowtie_self_intersecting",
+                [
+                    {
+                        "topological_zone": "WATER_AND_DOCKYARD",
+                        "change_operator": "GEOMORPHIC_CHANGE",
+                        "target_substrate": "SUBSTRATE_WATER_AND_DOCKYARD",
+                        "polygon_xy_ratios": [
+                            [0.10, 0.55],
+                            [0.60, 0.95],
+                            [0.60, 0.55],
+                            [0.10, 0.95],
+                        ],
+                    }
+                ],
+            ),
+        ]
+
+        strict_zero_exempt_labels = frozenset(
+            {
+                "empty_vertices",
+                "one_vertex",
+                "two_vertices",
+                "non_numeric_coords",
+                "missing_fields_and_non_dict",
+                "degenerate_bbox_x_inverted",
+                "degenerate_bbox_x_equal",
+                "degenerate_bbox_y_ge",
+                "out_of_canvas_bbox",
+                "partial_3key_bbox",
+                "bool_coords",
+                "nan_and_inf_coords",
+            }
+        )
+        for label, bad_contracts in malformed_cases:
+            with self.subTest(malformed_case=label):
+                plan_bad = _build_base_plan(contracts=bad_contracts)
+                exempt_mask, exempt_zones = _build_v4_exemption_mask(
+                    plan_data=plan_bad, width=w, height=h
+                )
+                self.assertEqual(exempt_mask.shape, (h, w))
+                self.assertIsInstance(exempt_zones, list)
+
+                res = evaluate_geometric_compliance(
+                    generated_bytes=self.cwb_gen_bytes,
+                    plan_data=plan_bad,
+                    original_bytes=self.cwb_orig_bytes,
+                )
+                ex_pct = res["v4_exempted_area_pct"]
+                ev_pct = res["v4_eval_area_pct"]
+                self.assertGreaterEqual(ex_pct, 0.0)
+                self.assertLessEqual(ex_pct, 100.0)
+                self.assertGreaterEqual(ev_pct, 0.0)
+                self.assertLessEqual(ev_pct, 100.0)
+                self.assertAlmostEqual(ex_pct + ev_pct, 100.0, delta=0.1)
+
+                if label in strict_zero_exempt_labels:
+                    self.assertEqual(int(np.count_nonzero(exempt_mask)), 0)
+                    self.assertEqual(exempt_zones, [])
+                    self.assertEqual(ex_pct, 0.0)
+                    self.assertEqual(ev_pct, 100.0)
+                    self.assertEqual(res["v4_exempted_zones"], [])
+                    self.assertEqual(
+                        res["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+                    )
+
+                score = res["corridor_structure_retention"]
+                if score is not None:
+                    self.assertTrue(math.isfinite(score))
+                    self.assertGreaterEqual(score, 0.0)
+                    self.assertLessEqual(score, 1.0)
+                    for ck, cv in res["v4_components"].items():
+                        self.assertTrue(
+                            math.isfinite(cv), f"{label} {ck} 非有限數: {cv}"
+                        )
+
+        # 多邊形重疊面積聯集驗證（兩個各佔 65% 且高度重疊的水岸多邊形 → 聯集為 80%，不可累加為 130%）
+        with self.subTest(overlap_case="waterfront_union_and_zone_dedup"):
+            plan_overlap = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.65,
+                        y_max=1.0,
+                    ),
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.15,
+                        y_min=y_min,
+                        x_max=0.80,
+                        y_max=1.0,
+                    ),
+                ]
+            )
+            exempt_mask, exempt_zones = _build_v4_exemption_mask(
+                plan_data=plan_overlap, width=w, height=h
+            )
+            self.assertEqual(exempt_zones, ["WATER_AND_DOCKYARD"])
+
+            res_ov = evaluate_geometric_compliance(
+                generated_bytes=self.cwb_gen_bytes,
+                plan_data=plan_overlap,
+                original_bytes=self.cwb_orig_bytes,
+            )
+            self.assertEqual(res_ov["v4_exempted_zones"], ["WATER_AND_DOCKYARD"])
+            self.assertEqual(
+                res_ov["v4_exemption_reason"], V4_EXEMPTION_REASON_PARTIAL
+            )
+            self.assertLessEqual(res_ov["v4_exempted_area_pct"], 100.0)
+            self.assertAlmostEqual(
+                res_ov["v4_exempted_area_pct"], 80.0, delta=1.5
+            )
+            self.assertAlmostEqual(res_ov["v4_eval_area_pct"], 20.0, delta=1.5)
+            self.assertAlmostEqual(
+                res_ov["v4_exempted_area_pct"] + res_ov["v4_eval_area_pct"],
+                100.0,
+                delta=0.1,
+            )
+
+    # ------------------------------------------------------------------
+    # 7. 缺口 A 補測組 2：KEEP 區零誤納與非合法契約防走後門測試
+    # ------------------------------------------------------------------
+    def test_keep_zones_and_non_exempt_contracts_never_exempted(self) -> None:
+        h, w = self.cwb_orig.shape[:2]
+        y_min = CORRIDOR_RETENTION_Y_MIN_RATIO
+
+        with self.subTest(case="non_exempt_and_adversarial_keep_contracts"):
+            plan_non_exempt = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="LOCKED_RIDGELINE",
+                        op="KEEP",
+                        substrate="SUBSTRATE_NATURAL_TERRAIN",
+                        x_min=0.0,
+                        y_min=0.20,
+                        x_max=1.0,
+                        y_max=0.60,
+                    ),
+                    _make_rect_contract(
+                        zone="SKY_CANVAS",
+                        op="KEEP",
+                        substrate="SUBSTRATE_SKY",
+                        x_min=0.0,
+                        y_min=0.0,
+                        x_max=1.0,
+                        y_max=0.35,
+                    ),
+                    # 對抗樣本：change_operator=KEEP 但掛上 WATER_AND_DOCKYARD / SUBSTRATE_WATER_AND_DOCKYARD
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="KEEP",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.50,
+                        y_max=1.0,
+                    ),
+                    _make_rect_contract(
+                        zone="STREET_CORRIDOR",
+                        op="REPLACE",
+                        substrate="SUBSTRATE_STREET_CORRIDOR",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=1.0,
+                        y_max=1.0,
+                    ),
+                    # 對抗樣本：REPLACE 即使掛上水岸區亦不可豁免
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="REPLACE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.50,
+                        y_min=y_min,
+                        x_max=1.0,
+                        y_max=1.0,
+                    ),
+                    # 未知無效算子與未知無效基底
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="INVALID_OPERATOR",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.50,
+                        y_max=1.0,
+                    ),
+                    _make_rect_contract(
+                        zone="STREET_CORRIDOR",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_UNKNOWN_INVALID",
+                        x_min=0.20,
+                        y_min=y_min,
+                        x_max=0.80,
+                        y_max=1.0,
+                    ),
+                ]
+            )
+            exempt_mask, exempt_zones = _build_v4_exemption_mask(
+                plan_data=plan_non_exempt, width=w, height=h
+            )
+            self.assertEqual(int(np.count_nonzero(exempt_mask)), 0)
+            self.assertEqual(exempt_zones, [])
+
+            res = evaluate_geometric_compliance(
+                generated_bytes=self.cwb_gen_bytes,
+                plan_data=plan_non_exempt,
+                original_bytes=self.cwb_orig_bytes,
+            )
+            self.assertEqual(res["v4_exempted_area_pct"], 0.0)
+            self.assertEqual(res["v4_eval_area_pct"], 100.0)
+            self.assertEqual(res["v4_exempted_zones"], [])
+            self.assertEqual(
+                res["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+            )
+
+        # 額外對抗測試：GEOMORPHIC_CHANGE 水岸多邊形與 KEEP 保護多邊形在下半部幾何重疊
+        with self.subTest(case="waterfront_overlapping_keep_zone_adversarial"):
+            plan_keep_overlap = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.50,
+                        y_max=1.0,
+                    ),
+                    _make_rect_contract(
+                        zone="LOCKED_RIDGELINE",
+                        op="KEEP",
+                        substrate="SUBSTRATE_NATURAL_TERRAIN",
+                        x_min=0.30,
+                        y_min=y_min,
+                        x_max=0.70,
+                        y_max=1.0,
+                    ),
+                ]
+            )
+            exempt_mask, _ = _build_v4_exemption_mask(
+                plan_data=plan_keep_overlap, width=w, height=h
+            )
+            keep_roi = np.zeros((h, w), dtype=bool)
+            keep_roi[
+                int(h * y_min) : h, int(w * 0.30) : int(w * 0.50)
+            ] = True
+            overlap_exempt_px = int(
+                np.count_nonzero((exempt_mask > 0) & keep_roi)
+            )
+            overlap_total_px = int(np.count_nonzero(keep_roi))
+            self.assertEqual(
+                overlap_exempt_px,
+                0,
+                f"重疊之 KEEP 保護區遭水岸豁免遮罩誤納: {overlap_exempt_px}/{overlap_total_px} px "
+                f"({overlap_exempt_px / max(1, overlap_total_px) * 100.0:.2f}%)",
+            )
+
+        # 補驗：異常空頂點 KEEP 契約不可退化為全畫布而誤清掉合法水岸豁免區
+        with self.subTest(
+            case="malformed_empty_keep_does_not_wipe_valid_waterfront"
+        ):
+            plan_empty_keep = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.40,
+                        y_max=1.0,
+                    ),
+                    {
+                        "topological_zone": "LOCKED_RIDGELINE",
+                        "change_operator": "KEEP",
+                        "target_substrate": "SUBSTRATE_NATURAL_TERRAIN",
+                        "polygon_xy_ratios": [],
+                    },
+                ]
+            )
+            res_ek = evaluate_geometric_compliance(
+                generated_bytes=self.cwb_gen_bytes,
+                plan_data=plan_empty_keep,
+                original_bytes=self.cwb_orig_bytes,
+            )
+            self.assertEqual(
+                res_ek["v4_exemption_reason"], V4_EXEMPTION_REASON_PARTIAL
+            )
+            self.assertEqual(res_ek["v4_exempted_zones"], ["WATER_AND_DOCKYARD"])
+            self.assertAlmostEqual(
+                res_ek["v4_exempted_area_pct"], 40.0, delta=1.5
+            )
+
+        # P1-2 回歸：純上半部水岸契約 (Y in [0.15, 0.45]) 對 V4 ROI (Y >= 0.52) 零貢獻 → 絕不可寫入 v4_exempted_zones
+        with self.subTest(
+            case="upper_half_only_waterfront_zero_roi_contribution"
+        ):
+            plan_upper_only = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=0.15,
+                        x_max=1.0,
+                        y_max=0.45,
+                    )
+                ]
+            )
+            res_up = evaluate_geometric_compliance(
+                generated_bytes=self.cwb_gen_bytes,
+                plan_data=plan_upper_only,
+                original_bytes=self.cwb_orig_bytes,
+            )
+            self.assertEqual(res_up["v4_exempted_area_pct"], 0.0)
+            self.assertEqual(res_up["v4_exempted_zones"], [])
+            self.assertEqual(
+                res_up["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+            )
+
+        # P1-2 回歸：跨上下半部水岸契約但下半部 Y >= 0.52 遭 KEEP 完全覆蓋 → 零貢獻且不寫入 v4_exempted_zones
+        with self.subTest(
+            case="lower_half_fully_covered_by_keep_zero_roi_contribution"
+        ):
+            plan_covered = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=0.35,
+                        x_max=0.60,
+                        y_max=0.90,
+                    ),
+                    _make_rect_contract(
+                        zone="LOCKED_RIDGELINE",
+                        op="KEEP",
+                        substrate="SUBSTRATE_NATURAL_TERRAIN",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=1.0,
+                        y_max=1.0,
+                    ),
+                ]
+            )
+            res_cov = evaluate_geometric_compliance(
+                generated_bytes=self.cwb_gen_bytes,
+                plan_data=plan_covered,
+                original_bytes=self.cwb_orig_bytes,
+            )
+            self.assertEqual(res_cov["v4_exempted_area_pct"], 0.0)
+            self.assertEqual(res_cov["v4_exempted_zones"], [])
+            self.assertEqual(
+                res_cov["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+            )
+
+        # P2-2 回歸：action_type=DETERMINISTIC_LOCK 保護契約同樣必須扣除重疊水岸像素
+        with self.subTest(
+            case="deterministic_lock_action_deducts_overlapping_waterfront"
+        ):
+            plan_det_lock = _build_base_plan(
+                contracts=[
+                    _make_rect_contract(
+                        zone="WATER_AND_DOCKYARD",
+                        op="GEOMORPHIC_CHANGE",
+                        substrate="SUBSTRATE_WATER_AND_DOCKYARD",
+                        x_min=0.0,
+                        y_min=y_min,
+                        x_max=0.50,
+                        y_max=1.0,
+                    ),
+                    {
+                        "topological_zone": "LOCKED_RIDGELINE",
+                        "change_operator": "REPLACE",
+                        "action_type": "DETERMINISTIC_LOCK",
+                        "target_substrate": "SUBSTRATE_NATURAL_TERRAIN",
+                        "polygon_xy_ratios": [
+                            [0.30, y_min],
+                            [0.70, y_min],
+                            [0.70, 1.0],
+                            [0.30, 1.0],
+                        ],
+                    },
+                ]
+            )
+            exempt_mask, _ = _build_v4_exemption_mask(
+                plan_data=plan_det_lock, width=w, height=h
+            )
+            lock_roi = np.zeros((h, w), dtype=bool)
+            lock_roi[
+                int(h * y_min) : h, int(w * 0.30) : int(w * 0.50)
+            ] = True
+            self.assertEqual(
+                int(np.count_nonzero((exempt_mask > 0) & lock_roi)), 0
+            )
+
+    # ------------------------------------------------------------------
+    # 8. 缺口 A 補測組 3：1970s 曼克頓都會峽谷 (KEEP_CANYON_MASS) 離線反事實測試
+    # ------------------------------------------------------------------
+    def test_manhattan_canyon_counterfactual_scenarios(self) -> None:
+        h, w = self.tsq_orig.shape[:2]
+        manhattan_plan: Dict[str, Any] = {
+            "policy_matrix": {
+                "backdrop_sky_policy": "KEEP_EXISTING_SKY",
+                "vertical_mass_policy": "KEEP_CANYON_MASS",
+            },
+            "geography_profile": {
+                "vanishing_point_x_ratio": 0.5,
+                "max_architecture_height_ratio": 0.88,
+            },
+            "region_contracts": [
+                _make_rect_contract(
+                    zone="SKY_CANVAS",
+                    op="KEEP",
+                    substrate="SUBSTRATE_SKY",
+                    x_min=0.25,
+                    y_min=0.0,
+                    x_max=0.75,
+                    y_max=0.24,
+                ),
+                _make_rect_contract(
+                    zone="LEFT_FACADE",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_ARCHITECTURAL_FACADE",
+                    x_min=0.0,
+                    y_min=0.0,
+                    x_max=0.32,
+                    y_max=0.82,
+                ),
+                _make_rect_contract(
+                    zone="RIGHT_FACADE",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_ARCHITECTURAL_FACADE",
+                    x_min=0.68,
+                    y_min=0.0,
+                    x_max=1.0,
+                    y_max=0.82,
+                ),
+                _make_rect_contract(
+                    zone="CENTRAL_BACKDROP",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_ARCHITECTURAL_FACADE",
+                    x_min=0.32,
+                    y_min=0.24,
+                    x_max=0.68,
+                    y_max=0.60,
+                ),
+                _make_rect_contract(
+                    zone="STREET_CORRIDOR",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_STREET_CORRIDOR",
+                    x_min=0.0,
+                    y_min=0.60,
+                    x_max=1.0,
+                    y_max=1.0,
+                ),
+            ],
+        }
+
+        # (a) + (b) 原圖照抄與輕微調色 → 豁免 0.0%、分數嚴格 > 0.86
+        mild_grade = np.clip(
+            self.tsq_orig.astype(np.float32) * np.array([0.96, 1.01, 1.04])
+            + 5.0,
+            0,
+            255,
+        ).astype(np.uint8)
+        for label, cand_bytes in (
+            ("exact_copy", self.tsq_orig_bytes),
+            ("mild_color_grade", _encode_png(mild_grade)),
+        ):
+            res = evaluate_geometric_compliance(
+                generated_bytes=cand_bytes,
+                plan_data=manhattan_plan,
+                original_bytes=self.tsq_orig_bytes,
+            )
+            self.assertEqual(res["v4_exempted_area_pct"], 0.0)
+            self.assertEqual(
+                res["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+            )
+            self.assertIsNotNone(res["corridor_structure_retention"])
+            self.assertGreater(
+                res["corridor_structure_retention"],
+                MAX_IDENTITY_COPY_RETENTION_CEILING,
+                f"曼克頓 {label} 應 > {MAX_IDENTITY_COPY_RETENTION_CEILING}, 實測={res['corridor_structure_retention']}",
+            )
+
+        # (c) 摩天峽谷路面壓暗＋招牌反照率翻新（幾何骨架保留）→ 穩居 [0.32, 0.86]
+        canyon_restyled = self.tsq_orig.copy().astype(np.float32)
+        road_poly = np.array(
+            [
+                [int(w * 0.24), int(h * 0.62)],
+                [int(w * 0.76), int(h * 0.62)],
+                [w, h],
+                [0, h],
+            ],
+            dtype=np.int32,
+        )
+        road_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(road_mask, [road_poly], 255)
+        canyon_restyled[road_mask > 0] = (
+            255.0 - canyon_restyled[road_mask > 0]
+        ) * 0.48
+        # 模擬兩側立面招牌反照率翻新（局部色相與對比翻轉，維持垂直建築骨架）
+        sign_mask = np.zeros((h, w), dtype=np.uint8)
+        sign_mask[int(h * 0.52) : int(h * 0.76), 0 : int(w * 0.28)] = 255
+        sign_mask[int(h * 0.52) : int(h * 0.76), int(w * 0.72) : w] = 255
+        sign_only = (sign_mask > 0) & (road_mask == 0)
+        canyon_restyled[sign_only] = (
+            255.0 - canyon_restyled[sign_only]
+        ) * 0.65 + 35.0
+        canyon_u8 = np.clip(canyon_restyled, 0, 255).astype(np.uint8)
+
+        res_restyle = evaluate_geometric_compliance(
+            generated_bytes=_encode_png(canyon_u8),
+            plan_data=manhattan_plan,
+            original_bytes=self.tsq_orig_bytes,
+        )
+        self.assertEqual(res_restyle["v4_exempted_area_pct"], 0.0)
+        self.assertEqual(
+            res_restyle["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+        )
+        score_restyle = res_restyle["corridor_structure_retention"]
+        self.assertIsNotNone(score_restyle)
+        self.assertGreaterEqual(
+            score_restyle,
+            MIN_CORRIDOR_RETENTION_FLOOR,
+            f"曼克頓峽谷翻新應 >= {MIN_CORRIDOR_RETENTION_FLOOR}, 實測={score_restyle}",
+        )
+        self.assertLessEqual(
+            score_restyle,
+            MAX_IDENTITY_COPY_RETENTION_CEILING,
+            f"曼克頓峽谷翻新應 <= {MAX_IDENTITY_COPY_RETENTION_CEILING}, 實測={score_restyle}",
+        )
+
+        # (d) 峽谷建築平移 20% 與嚴重透視扭曲崩塌 → 嚴格 < 0.32
+        shifted_20 = np.roll(self.tsq_orig, int(round(w * 0.20)), axis=1)
+        src_pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+        dst_pts = np.float32(
+            [
+                [w * 0.16, h * 0.14],
+                [w * 0.84, h * 0.06],
+                [w * 0.70, h * 0.94],
+                [w * 0.06, h * 0.80],
+            ]
+        )
+        warped_canyon = cv2.warpPerspective(
+            self.tsq_orig,
+            cv2.getPerspectiveTransform(src_pts, dst_pts),
+            (w, h),
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        for label, broken_img in (
+            ("shift_20pct", shifted_20),
+            ("perspective_collapse", warped_canyon),
+        ):
+            res_brk = evaluate_geometric_compliance(
+                generated_bytes=_encode_png(broken_img),
+                plan_data=manhattan_plan,
+                original_bytes=self.tsq_orig_bytes,
+            )
+            self.assertEqual(res_brk["v4_exempted_area_pct"], 0.0)
+            self.assertEqual(
+                res_brk["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+            )
+            self.assertIsNotNone(res_brk["corridor_structure_retention"])
+            self.assertLess(
+                res_brk["corridor_structure_retention"],
+                MIN_CORRIDOR_RETENTION_FLOOR,
+                f"曼克頓 {label} 應 < {MIN_CORRIDOR_RETENTION_FLOOR}, 實測={res_brk['corridor_structure_retention']}",
+            )
+
+    # ------------------------------------------------------------------
+    # 9. 缺口 A 補測組 4：未知地點 Proxy 模式 (SPATIAL_TEMPORAL_PROXY) 與 <15% 聯防邊界測試
+    # ------------------------------------------------------------------
+    def test_proxy_mode_urban_and_landscape_counterfactuals(self) -> None:
+        h, w = self.cwb_orig.shape[:2]
+        y_min = CORRIDOR_RETENTION_Y_MIN_RATIO
+        y_start = int(h * y_min)
+
+        # (1) Proxy 城市街道場景（無證據卡 ID、僅 SPATIAL_TEMPORAL_PROXY 標準契約）
+        proxy_urban_plan: Dict[str, Any] = {
+            "evidence_tier": "SPATIAL_TEMPORAL_PROXY",
+            "policy_matrix": {
+                "backdrop_sky_policy": "RELEASE_UPPER_SKY",
+                "vertical_mass_policy": "TRUNCATE_TO_LOW_RISE",
+            },
+            "geography_profile": {
+                "vanishing_point_x_ratio": 0.5,
+                "max_architecture_height_ratio": 0.55,
+            },
+            "region_contracts": [
+                _make_rect_contract(
+                    zone="SKY_CANVAS",
+                    op="DEMOLISH",
+                    substrate="SUBSTRATE_SKY",
+                    x_min=0.0,
+                    y_min=0.0,
+                    x_max=1.0,
+                    y_max=0.45,
+                ),
+                _make_rect_contract(
+                    zone="STREET_CORRIDOR",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_STREET_CORRIDOR",
+                    x_min=0.0,
+                    y_min=0.45,
+                    x_max=1.0,
+                    y_max=1.0,
+                ),
+            ],
+        }
+
+        res_proxy_copy = evaluate_geometric_compliance(
+            generated_bytes=self.cwb_orig_bytes,
+            plan_data=proxy_urban_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(res_proxy_copy["v4_exempted_area_pct"], 0.0)
+        self.assertEqual(
+            res_proxy_copy["v4_exemption_reason"], V4_EXEMPTION_REASON_NONE
+        )
+        self.assertGreater(
+            res_proxy_copy["corridor_structure_retention"],
+            MAX_IDENTITY_COPY_RETENTION_CEILING,
+        )
+
+        res_proxy_restyle = evaluate_geometric_compliance(
+            generated_bytes=self.cwb_gen_bytes,
+            plan_data=proxy_urban_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(res_proxy_restyle["v4_exempted_area_pct"], 0.0)
+        self.assertGreaterEqual(
+            res_proxy_restyle["corridor_structure_retention"],
+            MIN_CORRIDOR_RETENTION_FLOOR,
+        )
+        self.assertLessEqual(
+            res_proxy_restyle["corridor_structure_retention"],
+            MAX_IDENTITY_COPY_RETENTION_CEILING,
+        )
+
+        proxy_collapsed = np.roll(self.cwb_orig, int(round(w * 0.22)), axis=1)
+        res_proxy_fail = evaluate_geometric_compliance(
+            generated_bytes=_encode_png(proxy_collapsed),
+            plan_data=proxy_urban_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(res_proxy_fail["v4_exempted_area_pct"], 0.0)
+        self.assertLess(
+            res_proxy_fail["corridor_structure_retention"],
+            MIN_CORRIDOR_RETENTION_FLOOR,
+        )
+
+        # (2a) Proxy 開闊自然景觀／水岸場景：45% GEOMORPHIC_CHANGE + SUBSTRATE_NATURAL_TERRAIN
+        proxy_land_45_plan: Dict[str, Any] = {
+            "evidence_tier": "SPATIAL_TEMPORAL_PROXY",
+            "policy_matrix": {
+                "backdrop_sky_policy": "RELEASE_UPPER_SKY",
+                "vertical_mass_policy": "DEMOLISH_TO_WATER_LEVEL",
+            },
+            "geography_profile": {
+                "vanishing_point_x_ratio": 0.5,
+                "max_architecture_height_ratio": 0.42,
+            },
+            "region_contracts": [
+                _make_rect_contract(
+                    zone="SKY_CANVAS",
+                    op="DEMOLISH",
+                    substrate="SUBSTRATE_SKY",
+                    x_min=0.0,
+                    y_min=0.0,
+                    x_max=1.0,
+                    y_max=0.45,
+                ),
+                _make_rect_contract(
+                    zone="NATURAL_COASTLINE",
+                    op="GEOMORPHIC_CHANGE",
+                    substrate="SUBSTRATE_NATURAL_TERRAIN",
+                    x_min=0.0,
+                    y_min=y_min,
+                    x_max=0.45,
+                    y_max=1.0,
+                ),
+                _make_rect_contract(
+                    zone="STREET_CORRIDOR",
+                    op="REPLACE",
+                    substrate="SUBSTRATE_STREET_CORRIDOR",
+                    x_min=0.45,
+                    y_min=y_min,
+                    x_max=1.0,
+                    y_max=1.0,
+                ),
+            ],
+        }
+
+        land_45_pass_img = self.cwb_gen.copy()
+        land_45_pass_img[y_start:h, 0 : int(w * 0.45)] = (95, 140, 105)
+        res_l45_pass = evaluate_geometric_compliance(
+            generated_bytes=_encode_png(land_45_pass_img),
+            plan_data=proxy_land_45_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(
+            res_l45_pass["v4_exemption_reason"], V4_EXEMPTION_REASON_PARTIAL
+        )
+        self.assertFalse(res_l45_pass["v4_area_insufficient_exempted"])
+        self.assertAlmostEqual(
+            res_l45_pass["v4_exempted_area_pct"], 45.0, delta=1.5
+        )
+        self.assertAlmostEqual(
+            res_l45_pass["v4_eval_area_pct"], 55.0, delta=1.5
+        )
+        self.assertIsNotNone(res_l45_pass["corridor_structure_retention"])
+        self.assertGreaterEqual(
+            res_l45_pass["corridor_structure_retention"],
+            MIN_CORRIDOR_RETENTION_FLOOR,
+        )
+        self.assertLessEqual(
+            res_l45_pass["corridor_structure_retention"],
+            MAX_IDENTITY_COPY_RETENTION_CEILING,
+        )
+
+        land_45_fail_img = np.roll(self.cwb_orig, int(w * 0.25), axis=1)
+        land_45_fail_img[y_start:h, 0 : int(w * 0.45)] = (95, 140, 105)
+        res_l45_fail = evaluate_geometric_compliance(
+            generated_bytes=_encode_png(land_45_fail_img),
+            plan_data=proxy_land_45_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(
+            res_l45_fail["v4_exemption_reason"], V4_EXEMPTION_REASON_PARTIAL
+        )
+        self.assertIsNotNone(res_l45_fail["corridor_structure_retention"])
+        self.assertLess(
+            res_l45_fail["corridor_structure_retention"],
+            MIN_CORRIDOR_RETENTION_FLOOR,
+        )
+
+        # (2b) Proxy 開闊自然景觀 > 90%（剩餘有效面積 < 15%）→ 觸發面積不足豁免且其餘 CV 幾何防線仍完整執行
+        proxy_land_92_plan: Dict[str, Any] = {
+            "evidence_tier": "SPATIAL_TEMPORAL_PROXY",
+            "policy_matrix": {
+                "backdrop_sky_policy": "RELEASE_UPPER_SKY",
+                "vertical_mass_policy": "DEMOLISH_TO_WATER_LEVEL",
+            },
+            "geography_profile": {
+                "vanishing_point_x_ratio": 0.5,
+                "max_architecture_height_ratio": 0.42,
+            },
+            "region_contracts": [
+                _make_rect_contract(
+                    zone="SKY_CANVAS",
+                    op="DEMOLISH",
+                    substrate="SUBSTRATE_SKY",
+                    x_min=0.0,
+                    y_min=0.0,
+                    x_max=1.0,
+                    y_max=0.45,
+                ),
+                _make_rect_contract(
+                    zone="NATURAL_COASTLINE",
+                    op="GEOMORPHIC_CHANGE",
+                    substrate="SUBSTRATE_NATURAL_TERRAIN",
+                    x_min=0.0,
+                    y_min=y_min,
+                    x_max=0.92,
+                    y_max=1.0,
+                ),
+            ],
+        }
+        res_l92 = evaluate_geometric_compliance(
+            generated_bytes=self.cwb_gen_bytes,
+            plan_data=proxy_land_92_plan,
+            original_bytes=self.cwb_orig_bytes,
+        )
+        self.assertEqual(
+            res_l92["v4_exemption_reason"],
+            V4_EXEMPTION_REASON_AREA_INSUFFICIENT,
+        )
+        self.assertTrue(res_l92["v4_area_insufficient_exempted"])
+        self.assertIsNone(res_l92["corridor_structure_retention"])
+        self.assertLess(
+            res_l92["v4_eval_area_pct"], V4_MIN_VALID_AREA_RATIO * 100.0
+        )
+
+        # 驗證同一次回傳中非 V4 幾何防線均完整計算，未因 V4 面積不足豁免而跳過
+        self.assertIsInstance(res_l92["cv_sky_openness_pass"], bool)
+        self.assertIsInstance(res_l92["cv_rooftop_envelope_pass"], bool)
+        self.assertIsInstance(res_l92["cv_overall_compliant"], bool)
+        self.assertIsInstance(res_l92["haze_washout_detected"], bool)
+        self.assertGreater(res_l92["upper_sky_eval_area_pct"], 0.0)
+        self.assertTrue(math.isfinite(res_l92["upper_sky_pixel_ratio"]))
+        self.assertTrue(math.isfinite(res_l92["upper_edge_density"]))
+        self.assertEqual(
+            set(res_l92["cv_measured_building_height_by_side"].keys()),
+            {"LEFT_FACADE", "CENTRAL_BACKDROP", "RIGHT_FACADE"},
+        )
+        self.assertEqual(
+            set(res_l92["cv_intrusion_ratio_by_side"].keys()),
+            {"LEFT_FACADE", "CENTRAL_BACKDROP", "RIGHT_FACADE"},
+        )
+        self.assertIn("NATURAL_COASTLINE", res_l92["zone_rewrite_diffs"])
 
 
 if __name__ == "__main__":

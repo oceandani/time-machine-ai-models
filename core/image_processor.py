@@ -261,6 +261,10 @@ V4_EXEMPT_SUBSTRATES = frozenset(
 )
 V4_EXEMPT_ZONES = frozenset({"WATER_AND_DOCKYARD"})
 V4_EXCLUDED_ZONES = frozenset({"SKY_CANVAS"})
+V4_PROTECTED_OPERATORS = frozenset({"KEEP"})
+V4_PROTECTED_ACTION_TYPES = frozenset({"DETERMINISTIC_LOCK"})
+V4_PROTECTED_POST_COMPOSITE_RULES = frozenset({"PIXEL_EXACT_COPY_BACK"})
+V4_PROTECTED_INPAINT_MASK_MODES = frozenset({"ZERO_LOCK"})
 
 V4_EXEMPTION_REASON_NONE = "NONE"
 V4_EXEMPTION_REASON_PARTIAL = "PARTIAL_WATERFRONT_MASK_APPLIED"
@@ -455,56 +459,97 @@ def _unnormalize_bbox(
     return y1, x1, max(y1 + UNIT_STEP, y2), max(x1 + UNIT_STEP, x2)
 
 
+def _safe_finite_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _contract_to_pixel_polygon(
-    contract: Dict[str, Any], width: int, height: int
-) -> np.ndarray:
+    contract: Dict[str, Any],
+    width: int,
+    height: int,
+    allow_full_canvas_fallback: bool = True,
+) -> Optional[np.ndarray]:
     pts: List[List[int]] = []
     xy_ratios = contract.get("polygon_xy_ratios", [])
     if isinstance(xy_ratios, list) and len(xy_ratios) >= MIN_POLYGON_VERTICES:
         for pt in xy_ratios:
-            if isinstance(pt, list) and len(pt) == COORD_PAIR_LEN:
-                px = int(
-                    np.clip(
-                        float(pt[FIRST_INDEX]) * width, 0, width - UNIT_STEP
-                    )
-                )
-                py = int(
-                    np.clip(
-                        float(pt[SECOND_INDEX]) * height, 0, height - UNIT_STEP
-                    )
-                )
+            if isinstance(pt, (list, tuple)) and len(pt) == COORD_PAIR_LEN:
+                rx = _safe_finite_float(pt[FIRST_INDEX])
+                ry = _safe_finite_float(pt[SECOND_INDEX])
+                if rx is None or ry is None:
+                    continue
+                px = int(np.clip(rx * width, FIRST_INDEX, width - UNIT_STEP))
+                py = int(np.clip(ry * height, FIRST_INDEX, height - UNIT_STEP))
                 pts.append([px, py])
 
     if len(pts) < MIN_POLYGON_VERTICES:
-        x1 = int(
-            np.clip(
-                float(contract.get("x_min_ratio", 0.0)) * width,
-                0,
-                width - UNIT_STEP,
-            )
+        x_min_f = _safe_finite_float(contract.get("x_min_ratio"))
+        y_min_f = _safe_finite_float(contract.get("y_min_ratio"))
+        x_max_f = _safe_finite_float(contract.get("x_max_ratio"))
+        y_max_f = _safe_finite_float(contract.get("y_max_ratio"))
+        has_explicit_bbox = (
+            x_min_f is not None
+            and y_min_f is not None
+            and x_max_f is not None
+            and y_max_f is not None
         )
-        y1 = int(
-            np.clip(
-                float(contract.get("y_min_ratio", 0.0)) * height,
-                0,
-                height - UNIT_STEP,
+        if not allow_full_canvas_fallback:
+            if not has_explicit_bbox:
+                return None
+            if x_min_f >= x_max_f or y_min_f >= y_max_f:
+                return None
+            clamped_x_min = max(V4_UNIT_MIN, min(V4_UNIT_MAX, x_min_f))
+            clamped_x_max = max(V4_UNIT_MIN, min(V4_UNIT_MAX, x_max_f))
+            clamped_y_min = max(V4_UNIT_MIN, min(V4_UNIT_MAX, y_min_f))
+            clamped_y_max = max(V4_UNIT_MIN, min(V4_UNIT_MAX, y_max_f))
+            if (
+                clamped_x_min >= clamped_x_max
+                or clamped_y_min >= clamped_y_max
+            ):
+                return None
+            x1 = int(np.clip(clamped_x_min * width, FIRST_INDEX, width))
+            y1 = int(np.clip(clamped_y_min * height, FIRST_INDEX, height))
+            x2 = int(np.clip(clamped_x_max * width, FIRST_INDEX, width))
+            y2 = int(np.clip(clamped_y_max * height, FIRST_INDEX, height))
+            if x1 >= x2 or y1 >= y2:
+                return None
+            pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+        else:
+            x1 = int(
+                np.clip(
+                    (x_min_f if x_min_f is not None else V4_UNIT_MIN) * width,
+                    FIRST_INDEX,
+                    width - UNIT_STEP,
+                )
             )
-        )
-        x2 = int(
-            np.clip(
-                float(contract.get("x_max_ratio", 1.0)) * width,
-                x1 + UNIT_STEP,
-                width,
+            y1 = int(
+                np.clip(
+                    (y_min_f if y_min_f is not None else V4_UNIT_MIN) * height,
+                    FIRST_INDEX,
+                    height - UNIT_STEP,
+                )
             )
-        )
-        y2 = int(
-            np.clip(
-                float(contract.get("y_max_ratio", 1.0)) * height,
-                y1 + UNIT_STEP,
-                height,
+            x2 = int(
+                np.clip(
+                    (x_max_f if x_max_f is not None else V4_UNIT_MAX) * width,
+                    x1 + UNIT_STEP,
+                    width,
+                )
             )
-        )
-        pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+            y2 = int(
+                np.clip(
+                    (y_max_f if y_max_f is not None else V4_UNIT_MAX) * height,
+                    y1 + UNIT_STEP,
+                    height,
+                )
+            )
+            pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
 
     return np.array(pts, dtype=np.int32).reshape((-1, UNIT_STEP, COORD_PAIR_LEN))
 
@@ -2368,18 +2413,39 @@ def _evaluate_three_side_rooftop_envelope(
     )
 
 
+def _is_v4_protected_contract(contract: Dict[str, Any]) -> bool:
+    op = str(contract.get("change_operator", "")).strip()
+    action = str(contract.get("action_type", "")).strip()
+    gen_inputs = contract.get("generator_inputs", {})
+    gen_inputs_dict = gen_inputs if isinstance(gen_inputs, dict) else {}
+    post_rule = str(gen_inputs_dict.get("post_composite_rule", "")).strip()
+    mask_mode = str(
+        gen_inputs_dict.get(
+            "inpaint_mask_mode", contract.get("inpaint_mask_mode", "")
+        )
+    ).strip()
+    return (
+        op in V4_PROTECTED_OPERATORS
+        or action in V4_PROTECTED_ACTION_TYPES
+        or post_rule in V4_PROTECTED_POST_COMPOSITE_RULES
+        or mask_mode in V4_PROTECTED_INPAINT_MASK_MODES
+    )
+
+
 def _build_v4_exemption_mask(
     plan_data: Dict[str, Any],
     width: int,
     height: int,
 ) -> Tuple[np.ndarray, List[str]]:
     """
-    依 Stage 1 region_contracts 柵格化水岸填海／開闊自然景觀變更遮罩 (僅豁免實際變更區域，絕不連坐 SKY_CANVAS)：
+    依 Stage 1 region_contracts 柵格化水岸填海／開闊自然景觀變更遮罩 (僅豁免實際變更區域，絕不連坐 SKY_CANVAS 與 KEEP 區)：
     條件：
       1. topological_zone 不可屬於 V4_EXCLUDED_ZONES (例如 SKY_CANVAS)；
       2. change_operator 屬於 V4_EXEMPT_OPERATORS (GEOMORPHIC_CHANGE / DEMOLISH)；
       3. target_substrate 屬於 V4_EXEMPT_SUBSTRATES (SUBSTRATE_WATER_AND_DOCKYARD / SUBSTRATE_NATURAL_TERRAIN)
-         或 topological_zone 屬於 V4_EXEMPT_ZONES (WATER_AND_DOCKYARD)。
+         或 topological_zone 屬於 V4_EXEMPT_ZONES (WATER_AND_DOCKYARD)；
+      4. 強制以 allow_full_canvas_fallback=False 解析，異常無效契約直接略過，並扣除所有合法 KEEP 保護區像素；
+      5. 僅當扣除保護區後於 V4 有效評估 ROI (Y >= CORRIDOR_RETENTION_Y_MIN_RATIO) 存在實際像素貢獻時，才寫入 exempt_zones。
     """
     exempt_mask = np.zeros((height, width), dtype=np.uint8)
     exempt_zones: List[str] = []
@@ -2387,8 +2453,28 @@ def _build_v4_exemption_mask(
     if not isinstance(contracts, list):
         return exempt_mask, exempt_zones
 
+    corr_y_start = int(height * CORRIDOR_RETENTION_Y_MIN_RATIO)
+    keep_protection_mask = np.zeros((height, width), dtype=np.uint8)
     for contract in contracts:
         if not isinstance(contract, dict):
+            continue
+        if not _is_v4_protected_contract(contract):
+            continue
+        keep_poly = _contract_to_pixel_polygon(
+            contract, width, height, allow_full_canvas_fallback=False
+        )
+        if keep_poly is not None:
+            cv2.fillPoly(keep_protection_mask, [keep_poly], int(MAX_PIXEL_VAL))
+
+    has_keep_protection = bool(np.any(keep_protection_mask > FIRST_INDEX))
+    not_keep_mask = (
+        cv2.bitwise_not(keep_protection_mask) if has_keep_protection else None
+    )
+
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            continue
+        if _is_v4_protected_contract(contract):
             continue
         z_name = str(contract.get("topological_zone", "")).strip()
         op = str(contract.get("change_operator", "")).strip()
@@ -2404,10 +2490,23 @@ def _build_v4_exemption_mask(
         ):
             continue
 
-        poly = _contract_to_pixel_polygon(contract, width, height)
-        cv2.fillPoly(exempt_mask, [poly], int(MAX_PIXEL_VAL))
-        if z_name and z_name not in exempt_zones:
-            exempt_zones.append(z_name)
+        poly = _contract_to_pixel_polygon(
+            contract, width, height, allow_full_canvas_fallback=False
+        )
+        if poly is None:
+            continue
+
+        poly_mask = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillPoly(poly_mask, [poly], int(MAX_PIXEL_VAL))
+        effective_poly_mask = (
+            cv2.bitwise_and(poly_mask, not_keep_mask)
+            if not_keep_mask is not None
+            else poly_mask
+        )
+        if np.any(effective_poly_mask[corr_y_start:height, :] > FIRST_INDEX):
+            exempt_mask = cv2.bitwise_or(exempt_mask, effective_poly_mask)
+            if z_name and z_name not in exempt_zones:
+                exempt_zones.append(z_name)
 
     return exempt_mask, exempt_zones
 
