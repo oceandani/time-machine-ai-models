@@ -280,6 +280,21 @@ HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 HTTP_STATUS_GATEWAY_TIMEOUT = 504
 
 BASE_INPAINT_CHECKPOINT_NAME = "dreamshaper_8Inpainting.safetensors"
+ENV_COMFYUI_INPAINT_CHECKPOINT_KEY = "COMFYUI_INPAINT_CHECKPOINT"
+ENV_COMFYUI_CHECKPOINTS_DIR = os.getenv("COMFYUI_CHECKPOINTS_DIR", "").strip()
+INPAINT_CHECKPOINT_REQUIRED_NAME_TOKENS = ("inpainting", "inpaint")
+INPAINT_UNET_EXPECTED_IN_CHANNELS = 9
+INPAINT_UNET_INPUT_WEIGHT_KEY = "model.diffusion_model.input_blocks.0.0.weight"
+INPAINT_UNET_WEIGHT_SHAPE_MIN_DIMS = 2
+INPAINT_UNET_IN_CHANNELS_DIM_INDEX = 1
+SAFETENSORS_HEADER_LEN_BYTES = 8
+SAFETENSORS_MAX_HEADER_BYTES = 64 * 1024 * 1024
+SAFETENSORS_FILE_EXTENSION = ".safetensors"
+DEFAULT_COMFYUI_CHECKPOINT_SUBPATHS = (
+    "ComfyUI-Shared/models/checkpoints",
+    "ComfyUI/models/checkpoints",
+    "ComfyUI-Installs/ComfyUI/ComfyUI/models/checkpoints",
+)
 MLSD_CONTROLNET_MODEL_NAME = "control_v11p_sd15_mlsd.pth"
 DEPTH_CONTROLNET_MODEL_NAME = "control_v11f1p_sd15_depth.pth"
 MLSD_PREPROCESSOR_NODE_NAME = "M-LSDPreprocessor"
@@ -432,17 +447,21 @@ SENSITIVE_LOG_PATTERNS: Tuple[Tuple[str, str], ...] = (
 
 DEFAULT_IPADAPTER_WEIGHT = 0.58
 DEFAULT_IPADAPTER_END_AT = 0.82
+DEFAULT_IPADAPTER_MODEL_FILE = "ip-adapter-plus_sd15.safetensors"
+DEFAULT_CLIP_VISION_MODEL_FILE = "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+REQUIRED_CLIP_VISION_ARCH_TOKENS = ("vit-h", "vit_h")
+FORBIDDEN_CLIP_VISION_ARCH_TOKENS = ("bigg", "big-g", "vit-g")
 PREFERRED_IPADAPTER_PRESETS = (
     "PLUS (high strength)",
     "STANDARD (medium strength)",
     "VIT-G (medium strength)",
 )
-# 嚴守黑名單 #5：僅允許不破壞原圖 3D 街道透視之權重類型，徹底禁用任何含 composition 之類型
-PREFERRED_IPADAPTER_WEIGHT_TYPES = (
+# 嚴守黑名單 #5：僅允許 style transfer 風格類權重類型，徹底禁用任何含 composition 之類型
+ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES = (
     "style transfer",
-    "linear",
-    "standard",
+    "strong style transfer",
 )
+PREFERRED_IPADAPTER_WEIGHT_TYPES = ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES
 FORBIDDEN_IPADAPTER_WEIGHT_TOKENS = ("composition",)
 
 # IPAdapter Plus 官方 SD1.5 x CLIP Vision 嚴格配對規則 (對應本地 ip-adapter-plus_sd15.safetensors -> ViT-H)
@@ -452,22 +471,22 @@ CONTROLNET_INSTALL_DIR = "ComfyUI/models/controlnet/"
 CHECKPOINT_INSTALL_DIR = "ComfyUI/models/checkpoints/"
 IPADAPTER_PRESET_CLIPVISION_RULES: Dict[str, Dict[str, Any]] = {
     "PLUS (high strength)": {
-        "adapter_filename": "ip-adapter-plus_sd15.safetensors",
-        "official_filename": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
-        "required_arch_tokens": ("vit-h", "vit_h"),
-        "forbidden_arch_tokens": ("bigg", "big-g", "vit-g"),
+        "adapter_filename": DEFAULT_IPADAPTER_MODEL_FILE,
+        "official_filename": DEFAULT_CLIP_VISION_MODEL_FILE,
+        "required_arch_tokens": REQUIRED_CLIP_VISION_ARCH_TOKENS,
+        "forbidden_arch_tokens": FORBIDDEN_CLIP_VISION_ARCH_TOKENS,
     },
     "STANDARD (medium strength)": {
         "adapter_filename": "ip-adapter_sd15.safetensors",
-        "official_filename": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
-        "required_arch_tokens": ("vit-h", "vit_h"),
-        "forbidden_arch_tokens": ("bigg", "big-g", "vit-g"),
+        "official_filename": DEFAULT_CLIP_VISION_MODEL_FILE,
+        "required_arch_tokens": REQUIRED_CLIP_VISION_ARCH_TOKENS,
+        "forbidden_arch_tokens": FORBIDDEN_CLIP_VISION_ARCH_TOKENS,
     },
     "VIT-G (medium strength)": {
         "adapter_filename": "ip-adapter_sd15_vit-G.safetensors",
         "official_filename": "CLIP-ViT-bigG-14-laion2B-39B-b160k.safetensors",
-        "required_arch_tokens": ("bigg", "big-g", "vit-g"),
-        "forbidden_arch_tokens": ("vit-h", "vit_h"),
+        "required_arch_tokens": FORBIDDEN_CLIP_VISION_ARCH_TOKENS,
+        "forbidden_arch_tokens": REQUIRED_CLIP_VISION_ARCH_TOKENS,
     },
 }
 
@@ -491,6 +510,7 @@ IPADAPTER_APPLY_NODE_ID = "18"
 DEPTH_IMAGE_NODE_ID = "19"
 DEPTH_LOADER_NODE_ID = "20"
 DEPTH_APPLY_NODE_ID = "21"
+CLIP_VISION_LOADER_NODE_ID = "22"
 
 REQUIRED_BASE_EXEC_NODE_IDS = (
     MLSD_CONTROLNET_APPLY_NODE_ID,
@@ -500,6 +520,7 @@ REQUIRED_IPADAPTER_EXEC_NODE_IDS = (
     IPADAPTER_REF_IMAGE_NODE_ID,
     IPADAPTER_LOADER_NODE_ID,
     IPADAPTER_APPLY_NODE_ID,
+    CLIP_VISION_LOADER_NODE_ID,
 )
 REQUIRED_DEPTH_EXEC_NODE_IDS = (
     DEPTH_IMAGE_NODE_ID,
@@ -513,10 +534,9 @@ BASE_WORKFLOW_REQUIRED_OBJECT_INFO_NODES = (
     MLSD_PREPROCESSOR_NODE_NAME,
 )
 IPADAPTER_REQUIRED_OBJECT_INFO_NODES = (
-    "IPAdapterUnifiedLoader",
-    "IPAdapterAdvanced",
     "IPAdapterModelLoader",
     "CLIPVisionLoader",
+    "IPAdapterAdvanced",
 )
 DEPTH_PREPROCESSOR_OBJECT_INFO_NODES = (
     DEPTH_PREPROCESSOR_PRIMARY_NODE,
@@ -575,6 +595,7 @@ class ComfyUIExecutionResult(TypedDict):
     image_bytes: bytes
     seed_used: int
     prompt_id: str
+    checkpoint_used: str
     visual_reference_mode: str
     real_depth_preprocessor_enabled: bool
     ipadapter_requested: bool
@@ -1553,11 +1574,212 @@ def _verify_depth_weight_on_disk(
     )
 
 
+def _extract_pure_filename(raw_path_or_name: Any) -> str:
+    """剝離任意目錄前綴僅保留純檔名，確保日誌與回傳 metadata 絕不外洩本機絕對路徑。"""
+    normalized = str(raw_path_or_name or "").replace("\\", "/").strip()
+    return os.path.basename(normalized)
+
+
+def _resolve_target_inpaint_checkpoint(default_ckpt_name: str) -> str:
+    """單點讀取 COMFYUI_INPAINT_CHECKPOINT（去除前後空白）；未設定或為空時沿用工作流 JSON Node 4 預設值。"""
+    env_ckpt = os.getenv(ENV_COMFYUI_INPAINT_CHECKPOINT_KEY, "").strip()
+    if env_ckpt:
+        return env_ckpt
+    fallback = str(default_ckpt_name or "").strip()
+    return fallback or BASE_INPAINT_CHECKPOINT_NAME
+
+
+def _is_inpainting_checkpoint_name(ckpt_name: str) -> bool:
+    """檢查 Checkpoint 純檔名是否包含具名常數定義之 9-channel Inpainting 識別詞。"""
+    pure_lower = _extract_pure_filename(ckpt_name).lower()
+    if not pure_lower:
+        return False
+    return any(
+        token in pure_lower for token in INPAINT_CHECKPOINT_REQUIRED_NAME_TOKENS
+    )
+
+
+def _collect_comfyui_checkpoint_dirs() -> List[Path]:
+    """組裝本機 ComfyUI checkpoints/ 唯讀掃描目錄清單（僅供 safetensors 9-ch 檔頭加驗，絕不外洩路徑）。"""
+    candidates: List[Path] = []
+    env_ckpt_dir = os.getenv("COMFYUI_CHECKPOINTS_DIR", "").strip() or ENV_COMFYUI_CHECKPOINTS_DIR
+    if env_ckpt_dir:
+        candidates.append(Path(env_ckpt_dir).expanduser())
+    if ENV_COMFYUI_ROOT_DIR:
+        candidates.append(
+            Path(ENV_COMFYUI_ROOT_DIR).expanduser() / "models" / "checkpoints"
+        )
+    home_dir = Path.home()
+    for rel_subpath in DEFAULT_COMFYUI_CHECKPOINT_SUBPATHS:
+        candidates.append(home_dir / rel_subpath)
+
+    dedup_existing: List[Path] = []
+    seen_resolved: Set[str] = set()
+    for path_item in candidates:
+        if path_item.is_dir():
+            try:
+                key = str(path_item.resolve())
+            except OSError:
+                continue
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                dedup_existing.append(path_item)
+    return dedup_existing
+
+
+def _find_local_checkpoint_file(ckpt_option: str) -> Optional[Path]:
+    """安全唯讀定位本機 checkpoints 目錄下之對應實體檔案（防路徑遍歷）。"""
+    rel_norm = str(ckpt_option or "").replace("\\", "/").strip().lstrip("/")
+    pure_name = _extract_pure_filename(ckpt_option)
+    if not pure_name:
+        return None
+
+    for ckpt_dir in _collect_comfyui_checkpoint_dirs():
+        try:
+            base_resolved = ckpt_dir.resolve()
+        except OSError:
+            continue
+        for candidate_rel in (rel_norm, pure_name):
+            if not candidate_rel or ".." in Path(candidate_rel).parts:
+                continue
+            candidate_path = ckpt_dir / candidate_rel
+            if not candidate_path.is_file():
+                continue
+            try:
+                resolved_candidate = candidate_path.resolve(strict=True)
+                resolved_candidate.relative_to(base_resolved)
+            except (OSError, ValueError):
+                continue
+            return resolved_candidate
+    return None
+
+
+def _read_safetensors_unet_in_channels(file_path: Path) -> Optional[int]:
+    """純唯讀解析 safetensors JSON 檔頭（不載入權重張量），回傳 UNet 第一層卷積 in_channels。"""
+    try:
+        with open(file_path, "rb") as fp:
+            raw_len = fp.read(SAFETENSORS_HEADER_LEN_BYTES)
+            if len(raw_len) != SAFETENSORS_HEADER_LEN_BYTES:
+                return None
+            header_len = int.from_bytes(raw_len, byteorder="little", signed=False)
+            if header_len <= 0 or header_len > SAFETENSORS_MAX_HEADER_BYTES:
+                return None
+            raw_header = fp.read(header_len)
+            if len(raw_header) != header_len:
+                return None
+        header_obj = json.loads(raw_header.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+    if not isinstance(header_obj, dict):
+        return None
+    weight_meta = header_obj.get(INPAINT_UNET_INPUT_WEIGHT_KEY)
+    if not isinstance(weight_meta, dict):
+        return None
+    shape = weight_meta.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) < INPAINT_UNET_WEIGHT_SHAPE_MIN_DIMS
+    ):
+        return None
+    in_ch = shape[INPAINT_UNET_IN_CHANNELS_DIM_INDEX]
+    if isinstance(in_ch, bool) or not isinstance(in_ch, int):
+        return None
+    return in_ch
+
+
+def _validate_inpaint_checkpoint_9ch_guard(
+    resolved_ckpt_option: str,
+) -> str:
+    """
+    防輪迴黑名單 #1 9-channel Inpainting 底模安全門檻（Fail-Fast）：
+    1. 無論本機檔案是否可直讀，檔名均須含具名常數定義之 inpainting 識別詞，嚴禁誤載 4-channel 底模。
+    2. 若為 .safetensors 且可唯讀取得本機檔案，額外解析檔頭核驗 UNet in_channels == 9。
+    3. 所有日誌與錯誤訊息僅回報純檔名，絕不外洩本機絕對路徑。
+    """
+    pure_name = _extract_pure_filename(resolved_ckpt_option)
+    if not _is_inpainting_checkpoint_name(pure_name):
+        logger.error(
+            f"🚨 [9-Channel 底模防線攔截] 目標底模 '{pure_name}' 不含 Inpainting 識別詞 "
+            f"{INPAINT_CHECKPOINT_REQUIRED_NAME_TOKENS}，疑似 4-channel 一般底模，拒絕載入！"
+        )
+        raise HTTPException(
+            status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
+            detail={
+                "error": "INVALID_INPAINT_CHECKPOINT_NOT_9CH",
+                "checkpoint": pure_name,
+                "required_name_tokens": list(
+                    INPAINT_CHECKPOINT_REQUIRED_NAME_TOKENS
+                ),
+                "message": (
+                    f"防輪迴黑名單 #1 攔截：底模 '{pure_name}' 未符合 9-channel Inpainting 命名門檻 "
+                    f"(須含 {INPAINT_CHECKPOINT_REQUIRED_NAME_TOKENS})，嚴禁誤載 4-channel 底模！"
+                ),
+            },
+        )
+
+    if pure_name.lower().endswith(SAFETENSORS_FILE_EXTENSION):
+        local_ckpt_path = _find_local_checkpoint_file(resolved_ckpt_option)
+        if local_ckpt_path is not None:
+            detected_channels = _read_safetensors_unet_in_channels(
+                local_ckpt_path
+            )
+            if (
+                detected_channels is not None
+                and detected_channels != INPAINT_UNET_EXPECTED_IN_CHANNELS
+            ):
+                logger.error(
+                    f"🚨 [9-Channel 檔頭實測攔截] 底模 '{pure_name}' 實測 UNet in_channels="
+                    f"{detected_channels} != {INPAINT_UNET_EXPECTED_IN_CHANNELS}，拒絕載入！"
+                )
+                raise HTTPException(
+                    status_code=HTTP_STATUS_UNPROCESSABLE_ENTITY,
+                    detail={
+                        "error": "INVALID_INPAINT_CHECKPOINT_CHANNEL_MISMATCH",
+                        "checkpoint": pure_name,
+                        "detected_in_channels": detected_channels,
+                        "expected_in_channels": INPAINT_UNET_EXPECTED_IN_CHANNELS,
+                        "message": (
+                            f"防輪迴黑名單 #1 攔截：底模 '{pure_name}' safetensors 檔頭實測為 "
+                            f"{detected_channels}-channel（需 {INPAINT_UNET_EXPECTED_IN_CHANNELS}-channel Inpainting UNet），拒絕載入！"
+                        ),
+                    },
+                )
+    return pure_name
+
+
+def _validate_explicit_clip_vision_name(clip_name: str) -> Tuple[bool, str]:
+    """
+    顯式 CLIPVisionLoader ViT-H 配對規則驗證（對應 ip-adapter-plus_sd15.safetensors 1280 維輸入）：
+    檔名純名稱（小寫）必須包含 REQUIRED_CLIP_VISION_ARCH_TOKENS (vit-h / vit_h)
+    且不得包含 FORBIDDEN_CLIP_VISION_ARCH_TOKENS (bigg / big-g / vit-g)。
+    """
+    pure_name = _extract_pure_filename(clip_name)
+    pure_lower = pure_name.lower()
+    if not pure_lower:
+        return False, "CLIP Vision 檔名為空"
+    has_req = any(
+        tok in pure_lower for tok in REQUIRED_CLIP_VISION_ARCH_TOKENS
+    )
+    has_forbid = any(
+        tok in pure_lower for tok in FORBIDDEN_CLIP_VISION_ARCH_TOKENS
+    )
+    if has_req and not has_forbid:
+        return True, pure_name
+    return (
+        False,
+        (
+            f"CLIP Vision 檔名 '{pure_name}' 不符合 ViT-H 配對規則 "
+            f"(須含 {REQUIRED_CLIP_VISION_ARCH_TOKENS} 且禁用 {FORBIDDEN_CLIP_VISION_ARCH_TOKENS})"
+        ),
+    )
+
+
 def _validate_clip_vision_for_preset(
     obj_info: Dict[str, Any], preset_name: str
 ) -> Tuple[bool, List[str], List[str]]:
     """
-    嚴格核對本地 ComfyUI/models/clip_vision/ 是否安裝與目標 IPAdapter preset 相容之官方 CLIP Vision 模型。
+    向下相容輔助：核對本地 ComfyUI/models/clip_vision/ 是否安裝與指定 IPAdapter preset 相容之官方 CLIP Vision 模型。
     回傳: (是否相容就緒, 缺少之官方模型清單, 本地已檢測到之 CLIP Vision 檔案清單)
     """
     installed_clips = _extract_combo_options(
@@ -1578,7 +1800,7 @@ def _validate_clip_vision_for_preset(
     forbid_tokens = tuple(rule["forbidden_arch_tokens"])
 
     for clip_file in installed_clips:
-        clip_lower = os.path.basename(clip_file.replace("\\", "/")).lower()
+        clip_lower = _extract_pure_filename(clip_file).lower()
         if clip_lower == official_name.lower():
             return True, [], installed_clips
         has_req = any(tok in clip_lower for tok in req_tokens)
@@ -1633,13 +1855,16 @@ def _preflight_verify_checkpoint_exists(
         )
         resolved = _resolve_installed_model_option(installed, target_ckpt_name)
         if not resolved:
+            pure_target = _extract_pure_filename(target_ckpt_name)
             raise HTTPException(
                 status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
                 detail={
                     "error": "BASE_CHECKPOINT_MODEL_NOT_FOUND",
-                    "required_model": f"{CHECKPOINT_INSTALL_DIR}{target_ckpt_name}",
-                    "installed_checkpoints": installed,
-                    "message": f"本地 ComfyUI 缺少工作流所需 Checkpoint 模型 {target_ckpt_name}。",
+                    "required_model": pure_target,
+                    "installed_checkpoints": [
+                        _extract_pure_filename(c) for c in installed
+                    ],
+                    "message": f"本地 ComfyUI 缺少工作流所需 Checkpoint 模型 {pure_target}。",
                 },
             )
     return resolved
@@ -1648,12 +1873,18 @@ def _preflight_verify_checkpoint_exists(
 def _preflight_verify_base_workflow_assets(
     obj_info: Dict[str, Any],
     obj_info_ok: bool,
+    target_ckpt_name: str = BASE_INPAINT_CHECKPOINT_NAME,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """
-    路線 A 與全地貌基礎離線資產硬預檢 (支援子目錄路徑，快取缺件時自動重整一次並回傳最新 obj_info)：
-    驗證 M-LSDPreprocessor 已註冊，且本地已安裝目標 Inpainting Checkpoint 與 M-LSD ControlNet。
-    若連線已失敗 (obj_info_ok=False) 立即熔斷，不再重複發起全組 force_refresh 阻塞。
+    全地貌基礎離線資產硬預檢 (支援 .env 單點切換 9-channel 底模與子目錄路徑，快取缺件時自動重整一次)：
+    1. 先行攔截未通過 9-channel Inpainting 命名門檻之目標底模（嚴禁誤載 4-channel 底模）。
+    2. 驗證 M-LSDPreprocessor 已註冊，且目標 Checkpoint 與 M-LSD ControlNet 存在於 ComfyUI /object_info。
+    3. 通過選項核驗後執行 9-channel 安全門檻（含本機 safetensors header in_channels == 9 加驗）。
     """
+    pure_target_ckpt = _extract_pure_filename(target_ckpt_name)
+    if not _is_inpainting_checkpoint_name(pure_target_ckpt):
+        _validate_inpaint_checkpoint_9ch_guard(target_ckpt_name)
+
     if obj_info_ok and not obj_info:
         obj_info, obj_info_ok = _get_comfyui_object_info(
             node_names=BASE_WORKFLOW_REQUIRED_OBJECT_INFO_NODES,
@@ -1680,9 +1911,7 @@ def _preflight_verify_base_workflow_assets(
             info_map, "ControlNetLoader", "control_net_name"
         )
         return (
-            _resolve_installed_model_option(
-                ckpts, BASE_INPAINT_CHECKPOINT_NAME
-            ),
+            _resolve_installed_model_option(ckpts, target_ckpt_name),
             _resolve_installed_model_option(cns, MLSD_CONTROLNET_MODEL_NAME),
             has_mlsd_node,
         )
@@ -1722,22 +1951,27 @@ def _preflight_verify_base_workflow_assets(
         )
 
     if not resolved_ckpt:
-        installed_ckpts = _extract_combo_options(
-            obj_info, "CheckpointLoaderSimple", "ckpt_name"
-        )
+        installed_ckpts = [
+            _extract_pure_filename(c)
+            for c in _extract_combo_options(
+                obj_info, "CheckpointLoaderSimple", "ckpt_name"
+            )
+        ]
         logger.error(
-            f"🚨 [基礎模型預檢失敗] 本地 ComfyUI 缺少 {BASE_INPAINT_CHECKPOINT_NAME} | "
+            f"🚨 [基礎模型預檢失敗] 本地 ComfyUI 缺少目標底模 {pure_target_ckpt} | "
             f"已安裝清單: {installed_ckpts}"
         )
         raise HTTPException(
             status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
             detail={
                 "error": "BASE_CHECKPOINT_MODEL_NOT_FOUND",
-                "required_model": f"{CHECKPOINT_INSTALL_DIR}{BASE_INPAINT_CHECKPOINT_NAME}",
+                "required_model": pure_target_ckpt,
                 "installed_checkpoints": installed_ckpts,
-                "message": f"本地 ComfyUI 缺少基礎 Inpainting 模型 {BASE_INPAINT_CHECKPOINT_NAME}。",
+                "message": f"本地 ComfyUI 缺少目標 9-channel Inpainting 底模 {pure_target_ckpt}。",
             },
         )
+
+    _validate_inpaint_checkpoint_9ch_guard(resolved_ckpt)
 
     if not resolved_mlsd:
         installed_cns = _extract_combo_options(
@@ -2291,7 +2525,7 @@ def get_save_image_node_id(prompt_data: dict) -> str:
 
 
 def _bypass_ipadapter_in_payload(prompt_data: dict) -> None:
-    """移除 Node 16/17/18，並將 KSampler (Node 12) 的 model 輸入直接連回 Node 4 Checkpoint。"""
+    """移除 Node 16/17/18/22，並將 KSampler (Node 12) 的 model 輸入直接連回 Node 4 Checkpoint。"""
     for _, node_info in prompt_data.items():
         if (
             isinstance(node_info, dict)
@@ -2566,12 +2800,12 @@ def _prepare_ipadapter_conditioning_plan(
     ipadapter_end_at: float,
 ) -> Tuple[bool, str, List[str], Optional[str]]:
     """
-    上傳前之 ComfyUI IPAdapter 視覺條件鏈嚴格預檢與配置 (Nodes 16, 17, 18)：
-    - 嚴格區分 /object_info 無法連線 (COMFYUI_OBJECT_INFO_UNAVAILABLE) 與節點缺失 (IPADAPTER_NODE_MISSING)。
-    - 強制核驗全部四個 IPAdapter/CLIP 節點存在，缺件或空清單時重整快取一次，杜絕靜默跳過與陳舊快取誤判。
-    - 嚴守黑名單 #5：不論 valid_w_types 是否取得，皆徹底過濾含 'composition' 之禁用 weight_type。
-    - 階段 B 解凍 JSON 契約備註：目前凍結 JSON 之 Node 17 使用 IPAdapterUnifiedLoader 依 preset 載入；
-      待進入階段 B 解凍 JSON 時，應拆分為顯式 IPAdapterModelLoader + CLIPVisionLoader 注入實測檔名以完全關閉黑名單 #6 邊界。
+    上傳前之 ComfyUI IPAdapter 顯式雙 Loader 視覺條件鏈嚴格預檢與配置 (Nodes 16, 17, 18, 22)：
+    - 徹底關閉 P2-3 / 黑名單 #6：移除對 IPAdapterUnifiedLoader 黑盒之依賴，強制核驗
+      Node 17 (IPAdapterModelLoader)、Node 22 (CLIPVisionLoader) 與 Node 18 (IPAdapterAdvanced)。
+    - 核驗 Node 18 精準接線：model=["4", 0]、ipadapter=["17", 0]、clip_vision=["22", 0]、image=["16", 0]。
+    - 透過 /object_info 實測核驗模型存在，將驗證通過的精確檔名寫入 Node 17.ipadapter_file 與 Node 22.clip_name。
+    - 嚴守 ViT-H 配對規則與黑名單 #5（僅允許 style transfer 風格類，嚴禁含 composition）。
     回傳: (ipadapter_configured, ipa_status, missing_models, local_ref_path_to_upload)
     """
     if not enable_ipadapter:
@@ -2666,9 +2900,10 @@ def _prepare_ipadapter_conditioning_plan(
             None,
         )
 
-    # 1. 核驗工作流 JSON 之 Node 16 / 17 / 18 完整契約 (Node 18 嚴格限定 IPAdapterAdvanced)
+    # 1. 核驗工作流 JSON 之 Node 16 / 17 / 22 / 18 顯式雙 Loader 完整契約
     node16 = prompt_data.get(IPADAPTER_REF_IMAGE_NODE_ID)
     node17 = prompt_data.get(IPADAPTER_LOADER_NODE_ID)
+    node22 = prompt_data.get(CLIP_VISION_LOADER_NODE_ID)
     node18 = prompt_data.get(IPADAPTER_APPLY_NODE_ID)
     node16_meta = node16.get("_meta") if isinstance(node16, dict) else None
     node16_title = (
@@ -2682,39 +2917,41 @@ def _prepare_ipadapter_conditioning_plan(
         and "Historical Reference Image" in node16_title
         and isinstance(node16.get("inputs"), dict)
         and isinstance(node17, dict)
-        and node17.get("class_type") == "IPAdapterUnifiedLoader"
+        and node17.get("class_type") == "IPAdapterModelLoader"
         and isinstance(node17.get("inputs"), dict)
+        and isinstance(node22, dict)
+        and node22.get("class_type") == "CLIPVisionLoader"
+        and isinstance(node22.get("inputs"), dict)
         and isinstance(node18, dict)
         and node18.get("class_type") == "IPAdapterAdvanced"
         and isinstance(node18.get("inputs"), dict)
     )
     ipa_link_errors: List[str] = []
     if nodes_valid:
-        node17_inputs = node17["inputs"]
         node18_inputs = node18["inputs"]
         if not _is_valid_node_link(
-            node17_inputs.get("model"),
+            node18_inputs.get("model"),
             CHECKPOINT_NODE_ID,
             DEFAULT_NODE_OUTPUT_SLOT,
         ):
             ipa_link_errors.append(
-                f"Node 17.model={node17_inputs.get('model')} (需 [{CHECKPOINT_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
-            )
-        if not _is_valid_node_link(
-            node18_inputs.get("model"),
-            IPADAPTER_LOADER_NODE_ID,
-            DEFAULT_NODE_OUTPUT_SLOT,
-        ):
-            ipa_link_errors.append(
-                f"Node 18.model={node18_inputs.get('model')} (需 [{IPADAPTER_LOADER_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+                f"Node 18.model={node18_inputs.get('model')} (需 [{CHECKPOINT_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
             )
         if not _is_valid_node_link(
             node18_inputs.get("ipadapter"),
             IPADAPTER_LOADER_NODE_ID,
-            IPADAPTER_OBJ_OUTPUT_SLOT,
+            DEFAULT_NODE_OUTPUT_SLOT,
         ):
             ipa_link_errors.append(
-                f"Node 18.ipadapter={node18_inputs.get('ipadapter')} (需 [{IPADAPTER_LOADER_NODE_ID!r}, {IPADAPTER_OBJ_OUTPUT_SLOT}])"
+                f"Node 18.ipadapter={node18_inputs.get('ipadapter')} (需 [{IPADAPTER_LOADER_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
+            )
+        if not _is_valid_node_link(
+            node18_inputs.get("clip_vision"),
+            CLIP_VISION_LOADER_NODE_ID,
+            DEFAULT_NODE_OUTPUT_SLOT,
+        ):
+            ipa_link_errors.append(
+                f"Node 18.clip_vision={node18_inputs.get('clip_vision')} (需 [{CLIP_VISION_LOADER_NODE_ID!r}, {DEFAULT_NODE_OUTPUT_SLOT}])"
             )
         if not _is_valid_node_link(
             node18_inputs.get("image"),
@@ -2728,7 +2965,8 @@ def _prepare_ipadapter_conditioning_plan(
     if not nodes_valid or ipa_link_errors:
         if not nodes_valid:
             missing_models.append(
-                "JSON 缺少或無效之 Node 16 (Historical Reference Image) / Node 17 (IPAdapterUnifiedLoader) / Node 18 (IPAdapterAdvanced)"
+                "JSON 缺少或無效之 Node 16 (Historical Reference Image) / Node 17 (IPAdapterModelLoader) / "
+                "Node 22 (CLIPVisionLoader) / Node 18 (IPAdapterAdvanced)"
             )
         else:
             missing_models.append(
@@ -2771,68 +3009,18 @@ def _prepare_ipadapter_conditioning_plan(
             },
         )
 
-    # 2. 對齊 IPAdapterUnifiedLoader preset 枚舉
-    # [階段 B 邊界註記] 路線 A 期間 global_rebuild_workflow_api.json 凍結，Node 17 暫沿用黑盒
-    # IPAdapterUnifiedLoader 並以前置白名單 + IPAdapterModelLoader/CLIPVisionLoader 預檢收口；
-    # 待階段 B 解凍 JSON 時須拆接顯式 IPAdapterModelLoader + CLIPVisionLoader 並注入實測檔名以完全關閉黑名單 #6。
-    valid_presets = _extract_combo_options(
-        obj_info, "IPAdapterUnifiedLoader", "preset"
+    # 2. 顯式驗證 Node 17 (IPAdapterModelLoader) 權重檔存在於 /object_info 並寫回精確選項字串
+    requested_adapter = (
+        str(node17["inputs"].get("ipadapter_file") or "").strip()
+        or DEFAULT_IPADAPTER_MODEL_FILE
     )
-    chosen_preset = PREFERRED_IPADAPTER_PRESETS[COMBO_OPTIONS_INDEX]
-    cur_preset = node17["inputs"].get("preset", chosen_preset)
-    if valid_presets and cur_preset not in valid_presets:
-        chosen_preset = next(
-            (
-                p
-                for p in PREFERRED_IPADAPTER_PRESETS
-                if p in valid_presets and p in IPADAPTER_PRESET_CLIPVISION_RULES
-            ),
-            valid_presets[COMBO_OPTIONS_INDEX],
-        )
-    else:
-        chosen_preset = cur_preset
-    node17["inputs"]["preset"] = chosen_preset
-
-    # 3. 嚴格限制僅允許白名單內之 preset，杜絕未登錄 preset 靜默略過 Adapter 與 CLIP Vision 架構預檢
-    rule = IPADAPTER_PRESET_CLIPVISION_RULES.get(chosen_preset)
-    if not rule:
-        missing_models.append(
-            f"未登錄於安全配對白名單之 IPAdapter preset '{chosen_preset}' "
-            f"(允許清單: {list(IPADAPTER_PRESET_CLIPVISION_RULES.keys())})"
-        )
-        logger.error(
-            f"🚨 [IPAdapter Preset 白名單攔截] preset='{chosen_preset}' 未收錄於 "
-            "IPADAPTER_PRESET_CLIPVISION_RULES，拒絕靜默略過權重與 CLIP Vision 預檢！"
-        )
-        if strict_required:
-            raise HTTPException(
-                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
-                detail={
-                    "error": "IPADAPTER_PRESET_UNSUPPORTED",
-                    "historical_reference_applied": False,
-                    "required_preset": chosen_preset,
-                    "supported_presets": list(
-                        IPADAPTER_PRESET_CLIPVISION_RULES.keys()
-                    ),
-                    "missing_models": missing_models,
-                    "message": f"嚴格模式已中止：不支援未登錄白名單之 IPAdapter preset '{chosen_preset}'。",
-                },
-            )
-        _bypass_ipadapter_in_payload(prompt_data)
-        return (
-            False,
-            IPADAPTER_STATUS_BYPASSED_UNSUPPORTED_PRESET,
-            missing_models,
-            None,
-        )
-
-    required_adapter = str(rule["adapter_filename"])
     installed_adapters = _extract_combo_options(
         obj_info, "IPAdapterModelLoader", "ipadapter_file"
     )
-    if not _resolve_installed_model_option(
-        installed_adapters, required_adapter
-    ) and not refreshed_once:
+    resolved_adapter = _resolve_installed_model_option(
+        installed_adapters, requested_adapter
+    )
+    if not resolved_adapter and not refreshed_once:
         fresh_info, fresh_ok = _get_comfyui_object_info(
             node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES,
             force_refresh=True,
@@ -2863,16 +3051,16 @@ def _prepare_ipadapter_conditioning_plan(
             installed_adapters = _extract_combo_options(
                 obj_info, "IPAdapterModelLoader", "ipadapter_file"
             )
+            resolved_adapter = _resolve_installed_model_option(
+                installed_adapters, requested_adapter
+            )
 
-    if not _resolve_installed_model_option(
-        installed_adapters, required_adapter
-    ):
-        missing_models.append(
-            f"{IPADAPTER_INSTALL_DIR}{required_adapter} (preset: {chosen_preset})"
-        )
+    if not resolved_adapter:
+        pure_req_adapter = _extract_pure_filename(requested_adapter)
+        missing_models.append(f"{IPADAPTER_INSTALL_DIR}{pure_req_adapter}")
         logger.error(
-            f"🚨 [IPAdapter 權重預檢失敗] preset='{chosen_preset}' 缺少 {required_adapter} | "
-            f"本地已安裝: {installed_adapters or '空目錄'}"
+            f"🚨 [IPAdapter 權重預檢失敗] 缺少 {pure_req_adapter} | "
+            f"本地已安裝: {[_extract_pure_filename(a) for a in installed_adapters] or '空目錄'}"
         )
         if strict_required:
             raise HTTPException(
@@ -2880,10 +3068,11 @@ def _prepare_ipadapter_conditioning_plan(
                 detail={
                     "error": "IPADAPTER_MODEL_NOT_FOUND",
                     "historical_reference_applied": False,
-                    "required_preset": chosen_preset,
                     "missing_models": missing_models,
-                    "installed_ipadapter_models": installed_adapters,
-                    "message": f"嚴格模式已中止：缺少 IPAdapter 權重檔 {required_adapter}。",
+                    "installed_ipadapter_models": [
+                        _extract_pure_filename(a) for a in installed_adapters
+                    ],
+                    "message": f"嚴格模式已中止：缺少 IPAdapter 權重檔 {pure_req_adapter}。",
                 },
             )
         _bypass_ipadapter_in_payload(prompt_data)
@@ -2893,12 +3082,44 @@ def _prepare_ipadapter_conditioning_plan(
             missing_models,
             None,
         )
+    node17["inputs"]["ipadapter_file"] = resolved_adapter
 
-    # 4. 嚴格預檢 CLIP Vision 模型與 preset 的官方型號配對 (陳舊快取缺件時重整一次)
-    clip_ok, clip_missing, installed_clips = _validate_clip_vision_for_preset(
-        obj_info, chosen_preset
+    # 3. 顯式驗證 Node 22 (CLIPVisionLoader) ViT-H 配對規則與 /object_info 實存並寫回精確選項字串
+    requested_clip = (
+        str(node22["inputs"].get("clip_name") or "").strip()
+        or DEFAULT_CLIP_VISION_MODEL_FILE
     )
-    if not clip_ok and not refreshed_once:
+    clip_name_ok, clip_name_msg = _validate_explicit_clip_vision_name(
+        requested_clip
+    )
+    if not clip_name_ok:
+        missing_models.append(clip_name_msg)
+        logger.error(f"🚨 [CLIP Vision ViT-H 規則攔截] {clip_name_msg}")
+        if strict_required:
+            raise HTTPException(
+                status_code=HTTP_STATUS_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "CLIP_VISION_MODEL_NOT_FOUND",
+                    "historical_reference_applied": False,
+                    "missing_models": missing_models,
+                    "message": f"嚴格模式已中止：{clip_name_msg}",
+                },
+            )
+        _bypass_ipadapter_in_payload(prompt_data)
+        return (
+            False,
+            IPADAPTER_STATUS_BYPASSED_MISSING_CLIPVISION,
+            missing_models,
+            None,
+        )
+
+    installed_clips = _extract_combo_options(
+        obj_info, "CLIPVisionLoader", "clip_name"
+    )
+    resolved_clip = _resolve_installed_model_option(
+        installed_clips, requested_clip
+    )
+    if not resolved_clip and not refreshed_once:
         fresh_info, fresh_ok = _get_comfyui_object_info(
             node_names=IPADAPTER_REQUIRED_OBJECT_INFO_NODES, force_refresh=True
         )
@@ -2925,15 +3146,27 @@ def _prepare_ipadapter_conditioning_plan(
             )
         if fresh_info:
             obj_info = fresh_info
-            clip_ok, clip_missing, installed_clips = (
-                _validate_clip_vision_for_preset(obj_info, chosen_preset)
+            installed_clips = _extract_combo_options(
+                obj_info, "CLIPVisionLoader", "clip_name"
+            )
+            resolved_clip = _resolve_installed_model_option(
+                installed_clips, requested_clip
             )
 
-    if not clip_ok:
-        missing_models.extend(clip_missing)
+    resolved_clip_valid = False
+    if resolved_clip:
+        resolved_clip_valid, _ = _validate_explicit_clip_vision_name(
+            resolved_clip
+        )
+
+    if not resolved_clip or not resolved_clip_valid:
+        pure_req_clip = _extract_pure_filename(requested_clip)
+        missing_models.append(
+            f"{CLIP_VISION_INSTALL_DIR}{pure_req_clip} (須符合 ViT-H 配對規則)"
+        )
         logger.error(
-            f"🚨 [IPAdapter x CLIP Vision 預檢失敗] preset='{chosen_preset}' 缺少配對模型: {clip_missing} | "
-            f"本地已安裝 CLIP Vision: {installed_clips or '空目錄'}"
+            f"🚨 [IPAdapter x CLIP Vision 預檢失敗] 找不到符合 ViT-H 規則之 {pure_req_clip} | "
+            f"本地已安裝 CLIP Vision: {[_extract_pure_filename(c) for c in installed_clips] or '空目錄'}"
         )
         if strict_required:
             raise HTTPException(
@@ -2941,13 +3174,14 @@ def _prepare_ipadapter_conditioning_plan(
                 detail={
                     "error": "CLIP_VISION_MODEL_NOT_FOUND",
                     "historical_reference_applied": False,
-                    "required_preset": chosen_preset,
                     "missing_models": missing_models,
-                    "installed_clip_vision_models": installed_clips,
+                    "installed_clip_vision_models": [
+                        _extract_pure_filename(c) for c in installed_clips
+                    ],
                     "message": (
                         f"嚴格模式已中止任務 (VISUAL_REFERENCE_MODE={MODE_STRICT_REQUIRED})："
-                        f"IPAdapter preset '{chosen_preset}' 找不到配對的官方 CLIP Vision 模型，"
-                        f"請下載並放入 {CLIP_VISION_INSTALL_DIR} 後再啟用 IPAdapter。"
+                        f"CLIPVisionLoader 找不到符合 ViT-H 配對規則之 {pure_req_clip}，"
+                        f"請放入 {CLIP_VISION_INSTALL_DIR} 後再啟用 IPAdapter。"
                     ),
                 },
             )
@@ -2958,41 +3192,46 @@ def _prepare_ipadapter_conditioning_plan(
             missing_models,
             None,
         )
+    node22["inputs"]["clip_name"] = resolved_clip
 
-    # 5. 對齊安全 weight_type (嚴守黑名單 #5：不論 valid_w_types 是否為空，均徹底過濾含 composition 之類型)
+    # 4. 驗證安全 weight_type (嚴守黑名單 #5：須屬於 style transfer 風格類且嚴禁含 composition)
+    raw_wt = str(node18["inputs"].get("weight_type", "")).strip()
+    raw_wt_low = raw_wt.lower()
     valid_w_types = _extract_combo_options(
         obj_info, "IPAdapterAdvanced", "weight_type"
     )
+    raw_wt_has_forbidden = any(
+        forb in raw_wt_low for forb in FORBIDDEN_IPADAPTER_WEIGHT_TOKENS
+    )
+    raw_wt_in_allowed_style = raw_wt_low in ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES
+
     chosen_wt: Optional[str] = None
-    if valid_w_types:
-        safe_w_types = [
-            wt
-            for wt in valid_w_types
-            if not any(
-                forb in wt.lower() for forb in FORBIDDEN_IPADAPTER_WEIGHT_TOKENS
+    if raw_wt and not raw_wt_has_forbidden and raw_wt_in_allowed_style:
+        if valid_w_types:
+            chosen_wt = next(
+                (
+                    wt
+                    for wt in valid_w_types
+                    if wt.lower() == raw_wt_low
+                    and not any(
+                        forb in wt.lower()
+                        for forb in FORBIDDEN_IPADAPTER_WEIGHT_TOKENS
+                    )
+                ),
+                None,
             )
-        ]
-        chosen_wt = next(
-            (wt for wt in PREFERRED_IPADAPTER_WEIGHT_TYPES if wt in safe_w_types),
-            safe_w_types[COMBO_OPTIONS_INDEX] if safe_w_types else None,
-        )
-    else:
-        existing_wt = str(node18["inputs"].get("weight_type", "")).strip()
-        existing_has_forbidden = any(
-            forb in existing_wt.lower()
-            for forb in FORBIDDEN_IPADAPTER_WEIGHT_TOKENS
-        )
-        if (
-            existing_wt
-            and not existing_has_forbidden
-            and existing_wt in PREFERRED_IPADAPTER_WEIGHT_TYPES
-        ):
-            chosen_wt = existing_wt
+        else:
+            chosen_wt = raw_wt
 
     if not chosen_wt:
         missing_models.append(
-            f"無安全之 IPAdapter weight_type (禁止含 {FORBIDDEN_IPADAPTER_WEIGHT_TOKENS}，"
+            f"無安全之 IPAdapter weight_type (須屬於 {ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES} "
+            f"且嚴禁含 {FORBIDDEN_IPADAPTER_WEIGHT_TOKENS}，"
             f"枚舉={valid_w_types or '未取得'}, JSON原值={node18['inputs'].get('weight_type')})"
+        )
+        logger.error(
+            f"🚨 [防輪迴黑名單 #5 攔截] IPAdapter weight_type='{raw_wt}' 違反安全規則 "
+            f"(允許={ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES}, 禁用詞={FORBIDDEN_IPADAPTER_WEIGHT_TOKENS})"
         )
         if strict_required:
             raise HTTPException(
@@ -3001,7 +3240,10 @@ def _prepare_ipadapter_conditioning_plan(
                     "error": "IPADAPTER_SAFE_WEIGHT_TYPE_UNAVAILABLE",
                     "historical_reference_applied": False,
                     "missing_models": missing_models,
-                    "message": "嚴格模式已攔截：本地 IPAdapter 無符合黑名單 #5 之安全 weight_type。",
+                    "message": (
+                        f"嚴格模式已攔截：IPAdapter weight_type='{raw_wt}' 違反防輪迴黑名單 #5 "
+                        f"(僅允許 {ALLOWED_IPADAPTER_STYLE_WEIGHT_TYPES}，嚴禁含 {FORBIDDEN_IPADAPTER_WEIGHT_TOKENS})。"
+                    ),
                 },
             )
         _bypass_ipadapter_in_payload(prompt_data)
@@ -3013,7 +3255,7 @@ def _prepare_ipadapter_conditioning_plan(
         )
     node18["inputs"]["weight_type"] = chosen_wt
 
-    # 6. 強制覆寫 Node 18 權重與 end_at 並主動強制接線 KSampler.model = ["18", 0]
+    # 5. 強制覆寫 Node 18 權重與 end_at 並主動強制接線 KSampler.model = ["18", 0]
     node18["inputs"]["weight"] = float(ipadapter_weight)
     node18["inputs"]["end_at"] = float(ipadapter_end_at)
     prompt_data[KSAMPLER_NODE_ID]["inputs"]["model"] = [
@@ -3022,9 +3264,11 @@ def _prepare_ipadapter_conditioning_plan(
     ]
 
     logger.info(
-        f"🔒 [覆寫合約] 預檢鎖定 IPAdapter (Node {IPADAPTER_APPLY_NODE_ID}) -> "
-        f"Preset={chosen_preset}, Weight={ipadapter_weight:.2f}, "
-        f"WeightType={chosen_wt}, EndAt={ipadapter_end_at:.2f}"
+        f"🔒 [覆寫合約] 預檢鎖定顯式雙 Loader IPAdapter (Node {IPADAPTER_LOADER_NODE_ID}/"
+        f"{CLIP_VISION_LOADER_NODE_ID}/{IPADAPTER_APPLY_NODE_ID}) -> "
+        f"Adapter={_extract_pure_filename(resolved_adapter)}, "
+        f"CLIPVision={_extract_pure_filename(resolved_clip)}, "
+        f"Weight={ipadapter_weight:.2f}, WeightType={chosen_wt}, EndAt={ipadapter_end_at:.2f}"
     )
     return (
         True,
@@ -3850,13 +4094,24 @@ def run_comfyui_global_rebuild(
         requested_timeout_sec=float(WORKFLOW_EXECUTION_TIMEOUT_SEC),
     )
 
+    json_default_ckpt = (
+        str(
+            ckpt_node_inputs.get("ckpt_name") or BASE_INPAINT_CHECKPOINT_NAME
+        ).strip()
+        or BASE_INPAINT_CHECKPOINT_NAME
+    )
+    target_ckpt_name = _resolve_target_inpaint_checkpoint(json_default_ckpt)
+
     base_obj_info, base_obj_ok = _get_comfyui_object_info(
         node_names=BASE_WORKFLOW_REQUIRED_OBJECT_INFO_NODES, force_refresh=False
     )
     resolved_ckpt_name, resolved_mlsd_name, fresh_base_obj_info = (
-        _preflight_verify_base_workflow_assets(base_obj_info, base_obj_ok)
+        _preflight_verify_base_workflow_assets(
+            base_obj_info, base_obj_ok, target_ckpt_name=target_ckpt_name
+        )
     )
     ckpt_node_inputs["ckpt_name"] = resolved_ckpt_name
+    checkpoint_used_name = _extract_pure_filename(resolved_ckpt_name)
     mlsd_loader_inputs["control_net_name"] = resolved_mlsd_name
 
     try:
@@ -3945,8 +4200,8 @@ def run_comfyui_global_rebuild(
             f"🖼️ [ComfyUI 生成器視覺輸入審計] Target={location} ({year}) | "
             f"Node 1 (Base)={base_img_name} | "
             f"Node 2 (BinaryMask)={mask_img_name} | "
-            f"Node 4 (Ckpt)={resolved_ckpt_name} | "
-            f"Node 7 (M-LSD)={resolved_mlsd_name} | "
+            f"Node 4 (Ckpt)={checkpoint_used_name} | "
+            f"Node 7 (M-LSD)={_extract_pure_filename(resolved_mlsd_name)} | "
             f"Node 15 (M-LSD Control)={ctrl_img_name} | "
             f"Node 19 (RealDepth Control)={depth_img_name if depth_configured else f'未啟用 ({depth_status})'} | "
             f"Node 16 (IPAdapter HistRef)={ref_img_name if ipadapter_configured else f'未啟用 ({ipa_status})'} | "
@@ -3993,7 +4248,10 @@ def run_comfyui_global_rebuild(
                 node_err.node_id in REQUIRED_IPADAPTER_EXEC_NODE_IDS
                 or (
                     node_err.node_type is not None
-                    and "ipadapter" in node_err.node_type.lower()
+                    and (
+                        "ipadapter" in node_err.node_type.lower()
+                        or "clipvision" in node_err.node_type.lower()
+                    )
                 )
             )
             if ipadapter_configured and effective_strict_ref and is_ipa_origin:
@@ -4152,6 +4410,7 @@ def run_comfyui_global_rebuild(
 
         logger.info(
             f"✅ [ComfyUI 執行實證] Target={location} ({year}) | PromptID={prompt_id} | "
+            f"Checkpoint={checkpoint_used_name} | "
             f"Seed={seed_to_use} | VisualRefMode={effective_mode} | VerifySource={verify_source} | "
             f"depth_control_applied={depth_control_applied} ({depth_status}) | "
             f"historical_reference_applied={historical_reference_applied} ({ipa_status}) | "
@@ -4162,6 +4421,7 @@ def run_comfyui_global_rebuild(
             "image_bytes": image_bytes,
             "seed_used": seed_to_use,
             "prompt_id": prompt_id,
+            "checkpoint_used": checkpoint_used_name,
             "visual_reference_mode": effective_mode,
             "real_depth_preprocessor_enabled": ENABLE_REAL_DEPTH_PREPROCESSOR,
             "ipadapter_requested": effective_enable_ipa,

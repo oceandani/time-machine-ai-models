@@ -157,15 +157,20 @@
   },
   "17": {
     "inputs": {
-      "preset": "PLUS (high strength)",
-      "model": [
-        "4",
-        0
-      ]
+      "ipadapter_file": "ip-adapter-plus_sd15.safetensors"
     },
-    "class_type": "IPAdapterUnifiedLoader",
+    "class_type": "IPAdapterModelLoader",
     "_meta": {
       "title": "Load IPAdapter Model"
+    }
+  },
+  "22": {
+    "inputs": {
+      "clip_name": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
+    },
+    "class_type": "CLIPVisionLoader",
+    "_meta": {
+      "title": "Load CLIP Vision Model"
     }
   },
   "18": {
@@ -177,12 +182,16 @@
       "end_at": 0.82,
       "embeds_scaling": "V only",
       "model": [
-        "17",
+        "4",
         0
       ],
       "ipadapter": [
         "17",
-        1
+        0
+      ],
+      "clip_vision": [
+        "22",
+        0
       ],
       "image": [
         "16",
